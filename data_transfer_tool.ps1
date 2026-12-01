@@ -799,7 +799,7 @@ $Global:DefaultFilters = @(
 )
 
 # UI FIX 1: Set Default Theme to Light Mode (IsDarkMode = $false)
-$Global:AppSettings = [PSCustomObject]@{ RclonePath = ""; GCloudPath = ""; IsDarkMode = $false; IsDebugMode = $false; TransferThreads = 3; CustomFilters = @(); DriveClientId = ""; DriveClientSecret = ""; GcsAuthType = "UserOAuth"; GcsServiceAccountKeyPath = ""; ForceRcloneGcs = $false; AutoResumeOnQuotaOrNet = $false; AutoResumeMaxAttempts = 3; MinimizeToTray = $false; DisableHttp2 = $true }
+$Global:AppSettings = [PSCustomObject]@{ RclonePath = ""; GCloudPath = ""; IsDarkMode = $false; IsDebugMode = $false; TransferThreads = 3; CustomFilters = @(); DriveClientId = ""; DriveClientSecret = ""; GcsAuthType = "UserOAuth"; GcsServiceAccountKeyPath = ""; ForceRcloneGcs = $false; AutoResumeOnQuotaOrNet = $false; AutoResumeMaxAttempts = 3; MinimizeToTray = $false; DisableHttp2 = $true; LogSkippedFiles = $false }
 
 # Dual Engine States
 $Global:SrcProvider = ""; $Global:DstProvider = ""
@@ -852,6 +852,9 @@ function Load-Settings {
     if (-not (Get-Member -InputObject $Global:AppSettings -Name "DisableHttp2" -ErrorAction SilentlyContinue)) {
         $Global:AppSettings | Add-Member -MemberType NoteProperty -Name "DisableHttp2" -Value $true
     }
+    if (-not (Get-Member -InputObject $Global:AppSettings -Name "LogSkippedFiles" -ErrorAction SilentlyContinue)) {
+        $Global:AppSettings | Add-Member -MemberType NoteProperty -Name "LogSkippedFiles" -Value $false
+    }
     
     try {
         if (Test-Path -LiteralPath $Global:SettingsFile -ErrorAction Stop) {
@@ -871,6 +874,7 @@ function Load-Settings {
             if ($null -ne $loaded.AutoResumeMaxAttempts) { $Global:AppSettings.AutoResumeMaxAttempts = [int]$loaded.AutoResumeMaxAttempts }
             if ($null -ne $loaded.MinimizeToTray) { $Global:AppSettings.MinimizeToTray = [bool]$loaded.MinimizeToTray }
             if ($null -ne $loaded.DisableHttp2) { $Global:AppSettings.DisableHttp2 = [bool]$loaded.DisableHttp2 }
+            if ($null -ne $loaded.LogSkippedFiles) { $Global:AppSettings.LogSkippedFiles = [bool]$loaded.LogSkippedFiles }
         }
     } catch {}
 }
@@ -1121,7 +1125,7 @@ function Save-Tasks { $Global:Tasks | ConvertTo-Json -Depth 10 | Out-File -Liter
 
 # --- 2. GUI INITIALIZATION (PROFILE MANAGER DESKTOP ARCHITECTURE v2.0.0) ---
 $Form = New-Object System.Windows.Forms.Form
-$Global:AppVersion = "2.1.8"
+$Global:AppVersion = "2.1.10"
 $Form.Text = "Data Transfer Tool v$($Global:AppVersion)"
 $ScreenArea = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
 $AppWidth = 1280; $AppHeight = if ($ScreenArea.Height -lt 850) { [math]::Max(720, $ScreenArea.Height - 50) } else { 840 }
@@ -1388,11 +1392,10 @@ $TabRaw = New-Object System.Windows.Forms.TabPage; $TabRaw.Text = "Raw Console"
 
 $PFilterBar = New-Object System.Windows.Forms.Panel; $PFilterBar.Dock = "Top"; $PFilterBar.Height = 28
 $ChkShowCopied = New-Object System.Windows.Forms.CheckBox; $ChkShowCopied.Text = "Copied"; $ChkShowCopied.Checked = $true; $ChkShowCopied.AutoSize = $true; $ChkShowCopied.Location = New-Object System.Drawing.Point(6, 5); $PFilterBar.Controls.Add($ChkShowCopied)
-$ChkShowSkipped = New-Object System.Windows.Forms.CheckBox; $ChkShowSkipped.Text = "Skipped"; $ChkShowSkipped.Checked = $true; $ChkShowSkipped.AutoSize = $true; $ChkShowSkipped.Location = New-Object System.Drawing.Point(78, 5); $PFilterBar.Controls.Add($ChkShowSkipped)
-$ChkShowFailed = New-Object System.Windows.Forms.CheckBox; $ChkShowFailed.Text = "Failed / Warn"; $ChkShowFailed.Checked = $true; $ChkShowFailed.AutoSize = $true; $ChkShowFailed.Location = New-Object System.Drawing.Point(154, 5); $PFilterBar.Controls.Add($ChkShowFailed)
-$LblLogSearch = New-Object System.Windows.Forms.Label; $LblLogSearch.Text = "Filter:"; $LblLogSearch.AutoSize = $true; $LblLogSearch.Location = New-Object System.Drawing.Point(258, 7); $PFilterBar.Controls.Add($LblLogSearch)
-$TxtLogSearch = New-Object System.Windows.Forms.TextBox; $TxtLogSearch.Location = New-Object System.Drawing.Point(296, 4); $TxtLogSearch.Size = New-Object System.Drawing.Size(180, 20); $TxtLogSearch.BorderStyle = "FixedSingle"; $PFilterBar.Controls.Add($TxtLogSearch)
-$LblEventStats = New-Object System.Windows.Forms.Label; $LblEventStats.Text = "Showing: 0 | Copied: 0 | Skipped: 0 | Failed: 0"; $LblEventStats.AutoSize = $false; $LblEventStats.AutoEllipsis = $true; $LblEventStats.Location = New-Object System.Drawing.Point(488, 7); $LblEventStats.Size = New-Object System.Drawing.Size(760, 18); $LblEventStats.Anchor = "Top, Left, Right"; $PFilterBar.Controls.Add($LblEventStats)
+$ChkShowFailed = New-Object System.Windows.Forms.CheckBox; $ChkShowFailed.Text = "Failed / Warn"; $ChkShowFailed.Checked = $true; $ChkShowFailed.AutoSize = $true; $ChkShowFailed.Location = New-Object System.Drawing.Point(78, 5); $PFilterBar.Controls.Add($ChkShowFailed)
+$LblLogSearch = New-Object System.Windows.Forms.Label; $LblLogSearch.Text = "Filter:"; $LblLogSearch.AutoSize = $true; $LblLogSearch.Location = New-Object System.Drawing.Point(182, 7); $PFilterBar.Controls.Add($LblLogSearch)
+$TxtLogSearch = New-Object System.Windows.Forms.TextBox; $TxtLogSearch.Location = New-Object System.Drawing.Point(220, 4); $TxtLogSearch.Size = New-Object System.Drawing.Size(180, 20); $TxtLogSearch.BorderStyle = "FixedSingle"; $PFilterBar.Controls.Add($TxtLogSearch)
+$LblEventStats = New-Object System.Windows.Forms.Label; $LblEventStats.Text = "Showing: 0 | Copied: 0 | Skipped/Unchanged: 0 | Failed: 0"; $LblEventStats.AutoSize = $false; $LblEventStats.AutoEllipsis = $true; $LblEventStats.Location = New-Object System.Drawing.Point(412, 7); $LblEventStats.Size = New-Object System.Drawing.Size(836, 18); $LblEventStats.Anchor = "Top, Left, Right"; $PFilterBar.Controls.Add($LblEventStats)
 
 $PnlActiveTransfer = New-Object System.Windows.Forms.Panel; $PnlActiveTransfer.Dock = "Top"; $PnlActiveTransfer.Height = 26; $PnlActiveTransfer.Visible = $false
 $LblActiveTransfer = New-Object System.Windows.Forms.Label; $LblActiveTransfer.Dock = "Fill"; $LblActiveTransfer.Font = New-Object System.Drawing.Font("Consolas", 8.5, [System.Drawing.FontStyle]::Bold); $LblActiveTransfer.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft; $LblActiveTransfer.AutoEllipsis = $true; $LblActiveTransfer.Padding = New-Object System.Windows.Forms.Padding(6, 0, 6, 0); $LblActiveTransfer.Text = ""
@@ -1823,7 +1826,7 @@ $Global:ActiveStoreRef = $Global:EventStore
 function Refresh-DetailsGrid([bool]$scrollToBottom = $false) {
     $store = if ($Global:ActiveStoreRef) { $Global:ActiveStoreRef } else { $Global:EventStore }
     if (-not $DgvDetails -or -not $store) { return }
-    $Global:FilteredEvents = $store.BuildFilteredView($ChkShowCopied.Checked, $ChkShowSkipped.Checked, $ChkShowFailed.Checked, $TxtLogSearch.Text.Trim())
+    $Global:FilteredEvents = $store.BuildFilteredView($ChkShowCopied.Checked, $ChkShowCopied.Checked, $ChkShowFailed.Checked, $TxtLogSearch.Text.Trim())
     $activeJob = if ($Global:SelectedProfileId -and $Global:ActiveJobs.ContainsKey($Global:SelectedProfileId)) { $Global:ActiveJobs[$Global:SelectedProfileId] } else { $null }
     if ($activeJob -and $activeJob.ActiveTransfers -and $activeJob.ActiveTransfers.Count -gt 0) {
         $searchQ = $TxtLogSearch.Text.Trim().ToLowerInvariant()
@@ -1906,7 +1909,6 @@ function Refresh-DetailsGrid([bool]$scrollToBottom = $false) {
 }
 
 $ChkShowCopied.Add_CheckedChanged({ Refresh-DetailsGrid $false })
-$ChkShowSkipped.Add_CheckedChanged({ Refresh-DetailsGrid $false })
 $ChkShowFailed.Add_CheckedChanged({ Refresh-DetailsGrid $false })
 $TxtLogSearch.Add_TextChanged({ Refresh-DetailsGrid $false })
 
@@ -2375,7 +2377,7 @@ $BtnSrcFilter.Add_Click({ Show-FilterDialog })
 function Show-SettingsDialog {
     $SF = New-Object System.Windows.Forms.Form
     $SF.Text = "Configuration Settings"
-    $SF.Size = New-Object System.Drawing.Size(530, 725); $SF.StartPosition = "CenterParent"; $SF.FormBorderStyle = "FixedDialog"; $SF.MaximizeBox = $false; $SF.MinimizeBox = $false
+    $SF.Size = New-Object System.Drawing.Size(530, 785); $SF.StartPosition = "CenterParent"; $SF.FormBorderStyle = "FixedDialog"; $SF.MaximizeBox = $false; $SF.MinimizeBox = $false
     $SF.BackColor = $Form.BackColor; $SF.ForeColor = $Form.ForeColor
     
     $lblR = New-Object System.Windows.Forms.Label; $lblR.Text = "Rclone.exe Path:"; $lblR.Location = New-Object System.Drawing.Point(15, 20); $lblR.AutoSize = $true; $SF.Controls.Add($lblR)
@@ -2474,12 +2476,27 @@ function Show-SettingsDialog {
     $lblHttp2Note.Location = New-Object System.Drawing.Point(33, 550); $lblHttp2Note.Size = New-Object System.Drawing.Size(467, 44)
     $SF.Controls.Add($lblHttp2Note)
 
-    $btnGlobalFilters = New-Object System.Windows.Forms.Button; $btnGlobalFilters.Text = "Global Exclusion Filters..."; $btnGlobalFilters.Location = New-Object System.Drawing.Point(15, 600); $btnGlobalFilters.Size = New-Object System.Drawing.Size(175, 28); $btnGlobalFilters.FlatStyle="Flat"; $btnGlobalFilters.FlatAppearance.BorderSize=1; $btnGlobalFilters.FlatAppearance.BorderColor=[System.Drawing.Color]::Gray; $btnGlobalFilters.BackColor = $BtnSettings.BackColor; $btnGlobalFilters.ForeColor = $BtnSettings.ForeColor; $SF.Controls.Add($btnGlobalFilters)
+    $chkLogSkipped = New-Object System.Windows.Forms.CheckBox
+    $chkLogSkipped.Text = "Log Individual Skipped/Unchanged Files (Verbose)"
+    $chkLogSkipped.Location = New-Object System.Drawing.Point(15, 598)
+    $chkLogSkipped.Size = New-Object System.Drawing.Size(470, 20)
+    $chkLogSkipped.Checked = [bool]$Global:AppSettings.LogSkippedFiles
+    $SF.Controls.Add($chkLogSkipped)
+
+    $lblLogSkippedNote = New-Object System.Windows.Forms.Label
+    $lblLogSkippedNote.UseMnemonic = $false
+    $lblLogSkippedNote.Text = "Optional (default: off). Records each unchanged/matched file in Live Details, CSV, and HTML reports using filtered Rclone DEBUG output. Keep unchecked for fastest performance on 100k+ file transfers (aggregate Skipped/Unchanged count is always shown)."
+    $lblLogSkippedNote.Font = New-Object System.Drawing.Font("Segoe UI", 8, [System.Drawing.FontStyle]::Italic)
+    $lblLogSkippedNote.ForeColor = if ($Global:AppSettings.IsDarkMode) { [System.Drawing.Color]::LightGray } else { [System.Drawing.Color]::DimGray }
+    $lblLogSkippedNote.Location = New-Object System.Drawing.Point(33, 618); $lblLogSkippedNote.Size = New-Object System.Drawing.Size(467, 42)
+    $SF.Controls.Add($lblLogSkippedNote)
+
+    $btnGlobalFilters = New-Object System.Windows.Forms.Button; $btnGlobalFilters.Text = "Global Exclusion Filters..."; $btnGlobalFilters.Location = New-Object System.Drawing.Point(15, 666); $btnGlobalFilters.Size = New-Object System.Drawing.Size(175, 28); $btnGlobalFilters.FlatStyle="Flat"; $btnGlobalFilters.FlatAppearance.BorderSize=1; $btnGlobalFilters.FlatAppearance.BorderColor=[System.Drawing.Color]::Gray; $btnGlobalFilters.BackColor = $BtnSettings.BackColor; $btnGlobalFilters.ForeColor = $BtnSettings.ForeColor; $SF.Controls.Add($btnGlobalFilters)
     $btnGlobalFilters.Add_Click({ Show-FilterDialog })
 
-    $btnSave = New-Object System.Windows.Forms.Button; $btnSave.Text = "Save & Apply"; $btnSave.Location = New-Object System.Drawing.Point(120, 638); $btnSave.Size = New-Object System.Drawing.Size(120, 30); $btnSave.FlatStyle="Flat"; $btnSave.FlatAppearance.BorderSize=1; $btnSave.FlatAppearance.BorderColor=[System.Drawing.Color]::Gray; $btnSave.BackColor = $BtnSettings.BackColor; $btnSave.ForeColor = $BtnSettings.ForeColor; $SF.Controls.Add($btnSave)
+    $btnSave = New-Object System.Windows.Forms.Button; $btnSave.Text = "Save & Apply"; $btnSave.Location = New-Object System.Drawing.Point(120, 704); $btnSave.Size = New-Object System.Drawing.Size(120, 30); $btnSave.FlatStyle="Flat"; $btnSave.FlatAppearance.BorderSize=1; $btnSave.FlatAppearance.BorderColor=[System.Drawing.Color]::Gray; $btnSave.BackColor = $BtnSettings.BackColor; $btnSave.ForeColor = $BtnSettings.ForeColor; $SF.Controls.Add($btnSave)
     
-    $btnHelp = New-Object System.Windows.Forms.Button; $btnHelp.Text = "Help / Guide"; $btnHelp.Location = New-Object System.Drawing.Point(260, 638); $btnHelp.Size = New-Object System.Drawing.Size(120, 30); $btnHelp.FlatStyle="Flat"; $btnHelp.FlatAppearance.BorderSize=1; $btnHelp.FlatAppearance.BorderColor=[System.Drawing.Color]::Gray; $btnHelp.BackColor = $BtnSettings.BackColor; $btnHelp.ForeColor = $BtnSettings.ForeColor; $SF.Controls.Add($btnHelp)
+    $btnHelp = New-Object System.Windows.Forms.Button; $btnHelp.Text = "Help / Guide"; $btnHelp.Location = New-Object System.Drawing.Point(260, 704); $btnHelp.Size = New-Object System.Drawing.Size(120, 30); $btnHelp.FlatStyle="Flat"; $btnHelp.FlatAppearance.BorderSize=1; $btnHelp.FlatAppearance.BorderColor=[System.Drawing.Color]::Gray; $btnHelp.BackColor = $BtnSettings.BackColor; $btnHelp.ForeColor = $BtnSettings.ForeColor; $SF.Controls.Add($btnHelp)
     
     $btnBR.Add_Click({ $fd = New-Object System.Windows.Forms.OpenFileDialog; $fd.Filter = "Executable (*.exe)|*.exe"; if ($fd.ShowDialog() -eq "OK") { $txtR.Text = $fd.FileName } })
     $btnBG.Add_Click({ $fb = New-Object System.Windows.Forms.FolderBrowserDialog; if ($fb.ShowDialog() -eq "OK") { $txtG.Text = $fb.SelectedPath } })
@@ -2519,6 +2536,7 @@ function Show-SettingsDialog {
         $Global:AppSettings.AutoResumeMaxAttempts = [int]$cmbMaxRetry.SelectedItem
         $Global:AppSettings.MinimizeToTray = $chkMinTray.Checked
         $Global:AppSettings.DisableHttp2 = $chkDisableHttp2.Checked
+        $Global:AppSettings.LogSkippedFiles = $chkLogSkipped.Checked
         
         $newSaKey = $txtSAKey.Text.Trim()
         if ([string]::IsNullOrWhiteSpace($newSaKey)) {
@@ -3814,8 +3832,13 @@ function Open-ProfileArtifact([string]$kind) {
                 $liveDur = if ($job.Stopwatch) { $job.Stopwatch.Elapsed.ToString("hh\:mm\:ss") } else { "00:00:00" }
                 $liveCopied = [long]$p.CumulativeCopied + $job.Copied
                 $liveBytes = [long]$p.CumulativeBytes + $job.EventStore.TotalBytesCopied
-                $liveTotItems = [math]::Max($job.TotalItems, ($liveCopied + $job.Skipped + $job.Failed))
-                Write-HtmlAuditReport -HtmlPath $job.HtmlLogPath -CsvPath $job.CsvLogPath -TxtPath $job.LogPath -TaskName $p.Name -Status $liveStatus -EngineName $job.Plan.EngineLabel -SourceDesc (Format-ProfileEndpoint $p $true) -DestDesc (Format-ProfileEndpoint $p $false) -DurationStr $liveDur -AvgSpeed $job.LastSpeed -ExitCode 0 -ResumeCount $job.ResumeCount -TotalSourceItems $liveTotItems -CopiedCount $liveCopied -SkippedCount $job.Skipped -FailedCount $job.Failed -TotalBytesCopied $liveBytes -Store $job.EventStore -RunType $(if ($job.PSObject.Properties['RunType']) { $job.RunType } else { "Full Run" })
+                $liveSkipped = [long]$job.Skipped
+                if ($job.PSObject.Properties['StatsChecks'] -and [long]$job.StatsChecks -gt 0) {
+                    $chkSkpLive = [math]::Max([long]0, ([long]$job.StatsChecks - [long]$job.Copied - [long]$job.Failed))
+                    if ($chkSkpLive -gt $liveSkipped) { $liveSkipped = $chkSkpLive }
+                }
+                $liveTotItems = [math]::Max($job.TotalItems, ($liveCopied + $liveSkipped + $job.Failed))
+                Write-HtmlAuditReport -HtmlPath $job.HtmlLogPath -CsvPath $job.CsvLogPath -TxtPath $job.LogPath -TaskName $p.Name -Status $liveStatus -EngineName $job.Plan.EngineLabel -SourceDesc (Format-ProfileEndpoint $p $true) -DestDesc (Format-ProfileEndpoint $p $false) -DurationStr $liveDur -AvgSpeed $job.LastSpeed -ExitCode 0 -ResumeCount $job.ResumeCount -TotalSourceItems $liveTotItems -CopiedCount $liveCopied -SkippedCount $liveSkipped -FailedCount $job.Failed -TotalBytesCopied $liveBytes -Store $job.EventStore -RunType $(if ($job.PSObject.Properties['RunType']) { $job.RunType } else { "Full Run" })
             } catch {}
             if ([System.IO.File]::Exists($job.HtmlLogPath)) { Start-Process $job.HtmlLogPath | Out-Null; return }
         }
@@ -5035,7 +5058,7 @@ function Build-ProfileCommandPlan {
         $rclonePerfFlags += "--disable-http2"
     }
     $cmdPreviewList = New-Object System.Collections.ArrayList
-    $rLogLevel = if ($Global:AppSettings.IsDebugMode) { "DEBUG" } else { "INFO" }
+    $rLogLevel = if ($Global:AppSettings.IsDebugMode -or $Global:AppSettings.LogSkippedFiles) { "DEBUG" } else { "INFO" }
     $useFastList = ($Profile.SrcProvider -in @("GCS", "GDRIVE") -or $Profile.DstProvider -in @("GCS", "GDRIVE"))
     $incGlobal = if ($Profile.PSObject.Properties['IncludeGlobalFilters']) { [bool]$Profile.IncludeGlobalFilters } else { $true }
     $globalFiltList = if ($Global:AppSettings.CustomFilters -and $Global:AppSettings.CustomFilters.Count -gt 0) { @($Global:AppSettings.CustomFilters) } else { @($Global:DefaultFilters) }
@@ -5319,7 +5342,7 @@ function Parse-JobLogLine($job, [string]$rawLine) {
                 $job.EventStore.AddEvent($evTime, "WARNING", $jObj, $jSize, "", $jMsg, "")
                 Append-JobRawLine $job "[DELETED] $jObj"
                 $job.Deleted++
-            } elseif ($jObj -and ($jMsg -cmatch "^Unchanged skipping" -or $jMsg -cmatch "^Excluded")) {
+            } elseif ($jObj -and ($jMsg -cmatch "^Unchanged skipping|^Excluded|^Size and modification time the same|^Sizes identical")) {
                 $job.EventStore.AddEvent($evTime, "SKIPPED", $jObj, $jSize, "", $jMsg, "")
                 $job.Skipped++
             } elseif ($jLevel -eq "error") {
