@@ -68,6 +68,11 @@ network_transfer.ico
 .agents/
 AGENTS.md
 graphify-out/
+/docs
+developer-guide.md
+admin-guide.md
+architecture.md
+
 
 # Backup files
 *.backup
