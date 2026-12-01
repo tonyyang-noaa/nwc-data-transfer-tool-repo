@@ -8,7 +8,7 @@
 
 ## Guide Version & Compatibility
 * **Target PowerShell Script**: `data_transfer_tool.ps1`
-* **Application Version**: `v2.1.7`
+* **Application Version**: `v2.1.8`
 * **Last Updated**: December 2026
 
 > **Note on Maintenance**: This document is synchronized directly with `data_transfer_tool.ps1`. Whenever new features, settings, or authentication options are introduced in script version updates, this User Guide is updated accordingly.
@@ -268,6 +268,14 @@ Click **Custom Filters** on the left control panel to open the **Exclusion Filte
 
 ## 6. Changelog
 
+### `v2.1.8` (2026-12-01)
+- **Fixed `GCS OAuth (Rclone)` File Browser Stuck at `(Loading...)`**:
+  - Added `--max-depth 1 --no-mimetype --contimeout 15s --timeout 25s` to `Invoke-RcloneGcsList` so `rclone lsjson` only lists the current folder instead of recursively scanning an entire multi-hundred-thousand-object bucket.
+  - Enforced strict auth isolation in `Get-CloudItems` so `GCS OAuth (Rclone)` and `Service Account` never fall through to slow `gcloud` / `gsutil` / `gsutil ls -r` commands on empty folders, and ensured `Update-Directory` always clears `(Loading...)` in `finally`.
+- **Faster GCS Project, Bucket & Folder Loading**:
+  - Added in-memory session caching for GCS Bearer tokens (`Get-GcsBearerTokenCached`), active GCP projects (`Get-GcsProjectsFast` via Cloud Resource Manager REST API), and project buckets (`Get-GcsBucketsFast` via GCS JSON API `projection=noAcl&fields=nextPageToken,items(name)`).
+  - Added `fields=nextPageToken,prefixes,items(name,updated)` projection to `Invoke-GcsJsonApiList` to shrink JSON payloads by ~80% during folder browsing.
+
 ### `v2.1.7` (2026-12-01)
 - **Instant Profile Switching & Context Menu Responsiveness**:
   - Upgraded `TransferEventStore` with a zero-allocation fast-scan path for large (500k+ row) `_events.csv` files, a pure-C# background loader (`StartAsyncCsvLoad`), and a 10-profile in-memory cache (`$Global:ProfileStoreCache`). Clicking or right-clicking profiles with massive logs now responds instantaneously without freezing the UI thread.
@@ -399,7 +407,7 @@ Click **Custom Filters** on the left control panel to open the **Exclusion Filte
 ## Guide Maintenance Policy
 
 This `USER_GUIDE.md` is maintained in sync with `data_transfer_tool.ps1`. Whenever a new version of the PowerShell script is released:
-1. The **Version & Compatibility** header in this guide and the version/executable references in **all markdown files** (`README.md`, `USER_GUIDE.md`, `architecture.md`, `admin-guide.md`, and `developer-guide.md`) are updated to match the latest build package version (e.g., `v2.1.7`), incrementing the patch/minor version after bug fixes.
+1. The **Version & Compatibility** header in this guide and the version/executable references in **all markdown files** (`README.md`, `USER_GUIDE.md`, `architecture.md`, `admin-guide.md`, and `developer-guide.md`) are updated to match the latest build package version (e.g., `v2.1.8`), incrementing the patch/minor version after bug fixes.
 2. A dated entry summarizing all bug fixes and enhancements is added under **Section 6. Changelog**.
 3. **Real Sanitized Screenshots Only**: Visuals in `docs/images/` must always be real screenshots of the application rendered with **example profiles and example log data** (never real profile names, internal bucket names, credentials, or production report logs).
 4. Any new configuration parameters, UI controls, CLI flags, or authentication mechanisms are added to the corresponding sections.

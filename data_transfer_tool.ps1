@@ -807,6 +807,14 @@ $Global:SrcPath = ""; $Global:DstPath = ""
 $Global:SrcLocalPath = ""; $Global:DstLocalPath = ""
 $Global:SrcIsFile = $false 
 $Global:DriveMap = @{}
+$Global:GcsTokenCache = @{}
+$Global:GcsProjectCache = $null
+$Global:GcsBucketCache = @{}
+function Clear-GcsDiscoveryCaches {
+    $Global:GcsTokenCache = @{}
+    $Global:GcsProjectCache = $null
+    $Global:GcsBucketCache = @{}
+}
 
 $Global:GCloudBin = ""
 $Global:RcloneExe = ""
@@ -1113,7 +1121,7 @@ function Save-Tasks { $Global:Tasks | ConvertTo-Json -Depth 10 | Out-File -Liter
 
 # --- 2. GUI INITIALIZATION (PROFILE MANAGER DESKTOP ARCHITECTURE v2.0.0) ---
 $Form = New-Object System.Windows.Forms.Form
-$Global:AppVersion = "2.1.7"
+$Global:AppVersion = "2.1.8"
 $Form.Text = "Data Transfer Tool v$($Global:AppVersion)"
 $ScreenArea = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
 $AppWidth = 1280; $AppHeight = if ($ScreenArea.Height -lt 850) { [math]::Max(720, $ScreenArea.Height - 50) } else { 840 }
@@ -2532,6 +2540,158 @@ function Show-SettingsDialog {
 }
 
 # REFACTORED: Now correctly accepts $IsSrc to map the exact Project ID needed to authenticate restricted buckets
+function Get-GcsBearerTokenCached([string]$ProbeBucket = "") {
+    $modeKey = if ($Global:AppSettings.GcsAuthType -eq "ServiceAccount") {
+        "SA"
+    } elseif ($Global:AppSettings.ForceRcloneGcs) {
+        "RcloneOAuth"
+    } else {
+        "GCloudSDK"
+    }
+    if ($modeKey -eq "SA") { return $null }
+
+    $nowUtc = [DateTimeOffset]::UtcNow
+    if ($Global:GcsTokenCache.ContainsKey($modeKey)) {
+        $entry = $Global:GcsTokenCache[$modeKey]
+        if ($entry -and -not [string]::IsNullOrWhiteSpace($entry.Token) -and $entry.ExpiresUtc -gt $nowUtc.AddMinutes(2)) {
+            return [string]$entry.Token
+        }
+    }
+
+    if ($modeKey -eq "RcloneOAuth") {
+        try {
+            if ($Global:TempConfig -and [System.IO.File]::Exists($Global:TempConfig)) {
+                $cfgTxt = [System.IO.File]::ReadAllText($Global:TempConfig)
+                $mSec = [regex]::Match($cfgTxt, "(?ms)\[$([regex]::Escape($Global:GcsBridgeName))\](.*?)(?=^\[|\z)")
+                if ($mSec.Success) {
+                    $mTok = [regex]::Match($mSec.Groups[1].Value, '(?m)^\s*token\s*=\s*(\{.*\})\s*$')
+                    if ($mTok.Success) {
+                        $tObj = $mTok.Groups[1].Value | ConvertFrom-Json -ErrorAction Stop
+                        $expUtc = $nowUtc.AddMinutes(30)
+                        $needsRefresh = $false
+                        if ($tObj.expiry) {
+                            try {
+                                $expUtc = [DateTimeOffset]::Parse([string]$tObj.expiry)
+                                if ($expUtc -lt $nowUtc.AddMinutes(2)) { $needsRefresh = $true }
+                            } catch {}
+                        }
+                        if ($needsRefresh -and $Global:RcloneExe) {
+                            $probeTarget = if (-not [string]::IsNullOrWhiteSpace($ProbeBucket)) { "${Global:GcsBridgeName}:${ProbeBucket}" } else { "${Global:GcsBridgeName}:" }
+                            [void](Execute-Cli-Result -cmdArgs "lsd `"$probeTarget`" --max-depth 1 --contimeout 10s --timeout 15s --config `"$Global:TempConfig`"" -isRclone $true)
+                            $cfgTxt = [System.IO.File]::ReadAllText($Global:TempConfig)
+                            $mSec2 = [regex]::Match($cfgTxt, "(?ms)\[$([regex]::Escape($Global:GcsBridgeName))\](.*?)(?=^\[|\z)")
+                            if ($mSec2.Success) {
+                                $mTok2 = [regex]::Match($mSec2.Groups[1].Value, '(?m)^\s*token\s*=\s*(\{.*\})\s*$')
+                                if ($mTok2.Success) {
+                                    $tObj = $mTok2.Groups[1].Value | ConvertFrom-Json -ErrorAction Stop
+                                    if ($tObj.expiry) { try { $expUtc = [DateTimeOffset]::Parse([string]$tObj.expiry) } catch {} }
+                                }
+                            }
+                        }
+                        if ($tObj -and -not [string]::IsNullOrWhiteSpace($tObj.access_token)) {
+                            $Global:GcsTokenCache[$modeKey] = [PSCustomObject]@{ Token = [string]$tObj.access_token; ExpiresUtc = $expUtc }
+                            return [string]$tObj.access_token
+                        }
+                    }
+                }
+            }
+        } catch {}
+        return $null
+    }
+
+    try {
+        $tRes = Execute-Cli-Result -cmdArgs "auth print-access-token" -isRclone $false
+        if ($tRes.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($tRes.StdOut)) {
+            $tok = ($tRes.StdOut.Trim() -split "`r?`n")[0].Trim()
+            if (-not [string]::IsNullOrWhiteSpace($tok)) {
+                $Global:GcsTokenCache[$modeKey] = [PSCustomObject]@{ Token = $tok; ExpiresUtc = $nowUtc.AddMinutes(20) }
+                return $tok
+            }
+        }
+    } catch {}
+    return $null
+}
+
+function Get-GcsProjectsFast {
+    if ($null -ne $Global:GcsProjectCache -and $Global:GcsProjectCache.Count -gt 0) {
+        return $Global:GcsProjectCache
+    }
+    $list = [System.Collections.Generic.List[string]]::new()
+    $tok = Get-GcsBearerTokenCached
+    if (-not [string]::IsNullOrWhiteSpace($tok)) {
+        try {
+            [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
+            $headers = @{ Authorization = "Bearer $tok" }
+            $pageToken = ""
+            do {
+                $uri = "https://cloudresourcemanager.googleapis.com/v1/projects?filter=lifecycleState%3AACTIVE&pageSize=500"
+                if (-not [string]::IsNullOrWhiteSpace($pageToken)) { $uri += "&pageToken=" + [System.Uri]::EscapeDataString($pageToken) }
+                $resp = Invoke-RestMethod -Uri $uri -Headers $headers -Method Get -TimeoutSec 12 -ErrorAction Stop
+                if ($resp -and $resp.projects) {
+                    foreach ($prj in $resp.projects) {
+                        if ($prj.projectId -and -not $list.Contains([string]$prj.projectId)) {
+                            $list.Add([string]$prj.projectId)
+                        }
+                    }
+                }
+                $pageToken = if ($resp -and $resp.nextPageToken) { [string]$resp.nextPageToken } else { "" }
+            } while (-not [string]::IsNullOrWhiteSpace($pageToken))
+        } catch {}
+    }
+    if ($list.Count -eq 0 -and -not $Global:AppSettings.ForceRcloneGcs) {
+        try {
+            $data = Execute-Cli-Json -cmdArgs "projects list --format=json" -isRclone $false
+            if ($data) {
+                $dArray = if ($data -is [array]) { $data } else { @($data) }
+                foreach ($d in $dArray) {
+                    if ($d.projectId -and -not $list.Contains([string]$d.projectId)) { $list.Add([string]$d.projectId) }
+                }
+            }
+        } catch {}
+    }
+    if ($list.Count -gt 0) {
+        $list.Sort()
+        $Global:GcsProjectCache = @($list)
+    }
+    return @($list)
+}
+
+function Get-GcsBucketsFast([string]$ProjectId) {
+    if ([string]::IsNullOrWhiteSpace($ProjectId)) { return @() }
+    if ($Global:GcsBucketCache.ContainsKey($ProjectId)) {
+        return @($Global:GcsBucketCache[$ProjectId])
+    }
+    $discovered = [System.Collections.Generic.List[string]]::new()
+    $tok = Get-GcsBearerTokenCached
+    if (-not [string]::IsNullOrWhiteSpace($tok)) {
+        try {
+            [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
+            $headers = @{ Authorization = "Bearer $tok" }
+            $pageToken = ""
+            do {
+                $uri = "https://storage.googleapis.com/storage/v1/b?project=" + [System.Uri]::EscapeDataString($ProjectId) + "&projection=noAcl&fields=nextPageToken,items(name)&maxResults=1000"
+                if (-not [string]::IsNullOrWhiteSpace($pageToken)) { $uri += "&pageToken=" + [System.Uri]::EscapeDataString($pageToken) }
+                $resp = Invoke-RestMethod -Uri $uri -Headers $headers -Method Get -TimeoutSec 12 -ErrorAction Stop
+                if ($resp -and $resp.items) {
+                    foreach ($b in $resp.items) {
+                        $bClean = ([string]$b.name).Trim() -replace '^gs://', '' -replace '/$', ''
+                        if ((Test-ValidGcsBucketName $bClean) -and -not $discovered.Contains($bClean)) {
+                            $discovered.Add($bClean)
+                        }
+                    }
+                }
+                $pageToken = if ($resp -and $resp.nextPageToken) { [string]$resp.nextPageToken } else { "" }
+            } while (-not [string]::IsNullOrWhiteSpace($pageToken))
+            if ($discovered.Count -gt 0) {
+                $discovered.Sort()
+                $Global:GcsBucketCache[$ProjectId] = @($discovered)
+                return @($discovered)
+            }
+        } catch {}
+    }
+    return @()
+}
+
 function Get-CloudItems([string]$Prov, [string]$Buc, [string]$Pth, [bool]$DirOnly, [bool]$IsSrc) {
     $parsed = New-Object System.Collections.ArrayList; $seen = @{}
     if ($Prov -eq "GCS") {
@@ -2541,75 +2701,47 @@ function Get-CloudItems([string]$Prov, [string]$Buc, [string]$Pth, [bool]$DirOnl
             if (-not ($Global:RcloneExe -and (Test-Path -LiteralPath $Global:TempConfig))) { return $false }
             $trimmedPth = $Pth.Trim('/')
             $target = if ([string]::IsNullOrWhiteSpace($trimmedPth)) { "${Global:GcsBridgeName}:${Buc}" } else { "${Global:GcsBridgeName}:${Buc}/${trimmedPth}" }
-            $args = "lsjson `"$target`" --config `"$Global:TempConfig`" --gcs-directory-markers"
-            $result = Execute-Cli-Json -cmdArgs $args -isRclone $true
-            if ($result) {
-                $rArray = if ($result -is [array]) { $result } else { @($result) }
-                foreach ($i in $rArray) {
-                    if ($null -eq $i -or [string]::IsNullOrWhiteSpace($i.Name)) { continue }
-                    $rawDate = if ($i.ModTime) { try { [DateTime]::Parse($i.ModTime) } catch { [DateTime]::MinValue } } else { [DateTime]::MinValue }
-                    if ($i.IsDir) {
-                        $leaf = "$($i.Name)/"
-                        if (-not $seen[$leaf]) {
-                            $seen[$leaf] = $true
-                            [void]$parsed.Add((New-BrowserListItem -Type 0 -Name $leaf -RawDate $rawDate))
-                        }
-                    } else {
-                        if (-not $DirOnly) {
-                            $leaf = $i.Name
-                            if ($leaf -ne ".placeholder" -and -not [string]::IsNullOrWhiteSpace($leaf) -and -not $seen[$leaf]) {
-                                $seen[$leaf] = $true
-                                [void]$parsed.Add((New-BrowserListItem -Type 1 -Name $leaf -RawDate $rawDate))
+            $args = "lsjson `"$target`" --max-depth 1 --no-mimetype --gcs-directory-markers --contimeout 15s --timeout 25s --config `"$Global:TempConfig`""
+            $res = Execute-Cli-Result -cmdArgs $args -isRclone $true
+            if ($res.ExitCode -eq 0) {
+                $outData = if ($res.StdOut) { $res.StdOut.Trim() } else { "" }
+                $firstChar = $outData.IndexOfAny([char[]]('[', '{'))
+                $lastChar = $outData.LastIndexOfAny([char[]](']', '}'))
+                if ($firstChar -ge 0 -and $lastChar -ge $firstChar) {
+                    $jsonString = $outData.Substring($firstChar, $lastChar - $firstChar + 1)
+                    try {
+                        $result = ConvertFrom-Json -InputObject $jsonString
+                        if ($result) {
+                            $rArray = if ($result -is [array]) { $result } else { @($result) }
+                            foreach ($i in $rArray) {
+                                if ($null -eq $i -or [string]::IsNullOrWhiteSpace($i.Name)) { continue }
+                                $rawDate = if ($i.ModTime) { try { [DateTime]::Parse($i.ModTime) } catch { [DateTime]::MinValue } } else { [DateTime]::MinValue }
+                                if ($i.IsDir) {
+                                    $leaf = "$($i.Name)/"
+                                    if (-not $seen[$leaf]) {
+                                        $seen[$leaf] = $true
+                                        [void]$parsed.Add((New-BrowserListItem -Type 0 -Name $leaf -RawDate $rawDate))
+                                    }
+                                } else {
+                                    if (-not $DirOnly) {
+                                        $leaf = $i.Name
+                                        if ($leaf -ne ".placeholder" -and -not [string]::IsNullOrWhiteSpace($leaf) -and -not $seen[$leaf]) {
+                                            $seen[$leaf] = $true
+                                            [void]$parsed.Add((New-BrowserListItem -Type 1 -Name $leaf -RawDate $rawDate))
+                                        }
+                                    }
+                                }
                             }
                         }
-                    }
+                    } catch {}
                 }
-                return ($parsed.Count -gt 0)
+                return $true
             }
             return $false
         }
 
-        function Get-GcsBearerToken {
-            if ($Global:AppSettings.ForceRcloneGcs -and $Global:AppSettings.GcsAuthType -eq "UserOAuth") {
-                try {
-                    if ($Global:TempConfig -and [System.IO.File]::Exists($Global:TempConfig)) {
-                        $cfgTxt = [System.IO.File]::ReadAllText($Global:TempConfig)
-                        $mSec = [regex]::Match($cfgTxt, "(?ms)\[$([regex]::Escape($Global:GcsBridgeName))\](.*?)(?=^\[|\z)")
-                        if ($mSec.Success) {
-                            $mTok = [regex]::Match($mSec.Groups[1].Value, '(?m)^\s*token\s*=\s*(\{.*\})\s*$')
-                            if ($mTok.Success) {
-                                $tObj = $mTok.Groups[1].Value | ConvertFrom-Json -ErrorAction Stop
-                                $needsRefresh = $false
-                                if ($tObj.expiry) {
-                                    try { if ([DateTimeOffset]::Parse([string]$tObj.expiry) -lt [DateTimeOffset]::UtcNow.AddMinutes(2)) { $needsRefresh = $true } } catch {}
-                                }
-                                if ($needsRefresh -and $Global:RcloneExe) {
-                                    [void](Execute-Cli-Result -cmdArgs "lsd `"${Global:GcsBridgeName}:${Buc}`" --max-depth 0 --config `"$Global:TempConfig`"" -isRclone $true)
-                                    $cfgTxt = [System.IO.File]::ReadAllText($Global:TempConfig)
-                                    $mSec2 = [regex]::Match($cfgTxt, "(?ms)\[$([regex]::Escape($Global:GcsBridgeName))\](.*?)(?=^\[|\z)")
-                                    if ($mSec2.Success) {
-                                        $mTok2 = [regex]::Match($mSec2.Groups[1].Value, '(?m)^\s*token\s*=\s*(\{.*\})\s*$')
-                                        if ($mTok2.Success) { $tObj = $mTok2.Groups[1].Value | ConvertFrom-Json -ErrorAction Stop }
-                                    }
-                                }
-                                if ($tObj -and -not [string]::IsNullOrWhiteSpace($tObj.access_token)) { return [string]$tObj.access_token }
-                            }
-                        }
-                    }
-                } catch {}
-                return $null
-            }
-            try {
-                $tRes = Execute-Cli-Result -cmdArgs "auth print-access-token" -isRclone $false
-                if ($tRes.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($tRes.StdOut)) {
-                    return ($tRes.StdOut.Trim() -split "`r?`n")[0].Trim()
-                }
-            } catch {}
-            return $null
-        }
-
         function Invoke-GcsJsonApiList {
-            $tok = Get-GcsBearerToken
+            $tok = Get-GcsBearerTokenCached $Buc
             if ([string]::IsNullOrWhiteSpace($tok)) { return $false }
             try {
                 [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
@@ -2619,11 +2751,11 @@ function Get-CloudItems([string]$Prov, [string]$Buc, [string]$Pth, [bool]$DirOnl
                 $headers = @{ Authorization = "Bearer $tok" }
                 $gotResponse = $false
                 do {
-                    $qParts = @("delimiter=%2F", "includeFoldersAsPrefixes=true", "maxResults=1000")
+                    $qParts = @("delimiter=%2F", "includeFoldersAsPrefixes=true", "maxResults=1000", "fields=nextPageToken%2Cprefixes%2Citems(name%2Cupdated)")
                     if (-not [string]::IsNullOrWhiteSpace($prefix)) { $qParts += ("prefix=" + [System.Uri]::EscapeDataString($prefix)) }
                     if (-not [string]::IsNullOrWhiteSpace($pageToken)) { $qParts += ("pageToken=" + [System.Uri]::EscapeDataString($pageToken)) }
                     $uri = "https://storage.googleapis.com/storage/v1/b/" + [System.Uri]::EscapeDataString($Buc) + "/o?" + ($qParts -join "&")
-                    $resp = Invoke-RestMethod -Uri $uri -Headers $headers -Method Get -TimeoutSec 20 -ErrorAction Stop
+                    $resp = Invoke-RestMethod -Uri $uri -Headers $headers -Method Get -TimeoutSec 15 -ErrorAction Stop
                     $gotResponse = $true
                     if ($resp.prefixes) {
                         foreach ($pf in $resp.prefixes) {
@@ -2675,9 +2807,10 @@ function Get-CloudItems([string]$Prov, [string]$Buc, [string]$Pth, [bool]$DirOnl
         # 0. Primary fast GCS JSON API listing (includes empty Console & Managed folders via includeFoldersAsPrefixes=true)
         if (Invoke-GcsJsonApiList) { return $parsed }
 
-        # 1. Fallback when ForceRcloneGcs or ServiceAccount is active: Rclone lsjson with --gcs-directory-markers.
+        # 1. When ForceRcloneGcs or ServiceAccount is active: use Rclone lsjson (--max-depth 1) and never fall through to gcloud/gsutil.
         if ($preferRcloneGcs) {
-            if (Invoke-RcloneGcsList) { return $parsed }
+            [void](Invoke-RcloneGcsList)
+            return $parsed
         }
 
         function Normalize-GcsCandidatePath([string]$LineValue) {
@@ -3001,7 +3134,10 @@ function Update-Directory([bool]$IsSrc) {
             if (-not $Global:LoadingHistory) { $BtnUpload.Enabled = $true } 
         }
     } finally {
-        if ($IsSrc) { $Global:IsLoadingSrcDir = $false } else { $Global:IsLoadingDstDir = $false }
+        if ($Global:IsLoadingSrcDir) { if ($IsSrc) { $Global:IsLoadingSrcDir = $false } }
+        if (-not $IsSrc) { $Global:IsLoadingDstDir = $false }
+        if ($Prov -eq "GCS" -and $LblP.Text -like "* (Loading...)") { $LblP.Text = "Path: gs://$Buc/$Pth" }
+        elseif ($Prov -eq "GDRIVE" -and $LblP.Text -like "* (Loading...)") { $LblP.Text = "Path: /$Pth" }
         $Form.Cursor = [System.Windows.Forms.Cursors]::Default
     }
 }
@@ -3870,6 +4006,7 @@ function Invoke-GlobalSignOut {
         if ($Global:AppSettings.GcsAuthType -eq "ServiceAccount") {
             $confirm = [System.Windows.Forms.MessageBox]::Show("Clear active Google Cloud Service Account credentials?", "Clear Service Account", "YesNo", "Question")
             if ($confirm -eq "Yes") {
+                Clear-GcsDiscoveryCaches
                 Revoke-GcsServiceAccount
                 [System.Windows.Forms.MessageBox]::Show("Service Account credentials cleared.", "Cleared") | Out-Null
             }
@@ -3891,6 +4028,7 @@ function Invoke-GlobalSignOut {
                     } catch {}
                 }
                 Remove-RcloneRemoteSection $Global:GcsBridgeName
+                Clear-GcsDiscoveryCaches
                 $Form.Cursor = [System.Windows.Forms.Cursors]::Default
                 [System.Windows.Forms.MessageBox]::Show("Rclone GCS OAuth token cleared! Click Login/Auth to sign in with a different account.", "Signed Out (Rclone)") | Out-Null
             }
@@ -4392,11 +4530,7 @@ function Handle-ProviderChange([bool]$IsSrc) {
                     $BtnSignOut.Visible = $true; $BtnSignOut.Enabled = $true; $BtnSignOut.BringToFront()
                     $CmbProj.Items.Clear(); [void]$CmbProj.Items.Add("--- Project ---"); [void]$CmbProj.Items.Add("[ No Project ID (Manual) ]")
                     try {
-                        $data = Execute-Cli-Json -cmdArgs "projects list --format=json" -isRclone $false
-                        if ($data) {
-                            $dArray = if ($data -is [array]) { $data } else { @($data) }
-                            $dArray | Select-Object -ExpandProperty projectId -ErrorAction SilentlyContinue | ForEach-Object { [void]$CmbProj.Items.Add($_) }
-                        }
+                        foreach ($pidItem in (Get-GcsProjectsFast)) { [void]$CmbProj.Items.Add($pidItem) }
                     } catch {}
                     $CmbProj.Enabled = $true; $CmbProj.SelectedIndex = 0
                     if (-not $IsSrc -and -not $Global:LoadingHistory) { $BtnDstRef.Enabled = $true }
@@ -4408,14 +4542,14 @@ function Handle-ProviderChange([bool]$IsSrc) {
                     $CmbProj.Enabled = $true; $CmbProj.SelectedIndex = 0
                 }
             } else {
-                try { $data = Execute-Cli-Json -cmdArgs "projects list --format=json" -isRclone $false } catch { $data = $null }
-                if ($data) {
+                $projListFast = @()
+                try { $projListFast = @(Get-GcsProjectsFast) } catch { $projListFast = @() }
+                if ($projListFast.Count -gt 0 -or (Test-TransferAuthValid "GCS")) {
                     $LblStat.Text = "Auth (gcloud)"; $LblStat.ForeColor = if ($Global:AppSettings.IsDarkMode) { "LightGreen" } else { "Green" }
                     $BtnAuth.Visible = $false; $BtnAuth.Enabled = $false
                     $BtnSignOut.Visible = $true; $BtnSignOut.Enabled = $true; $BtnSignOut.BringToFront()
                     $CmbProj.Items.Clear(); [void]$CmbProj.Items.Add("--- Project ---"); [void]$CmbProj.Items.Add("[ No Project ID (Manual) ]")
-                    $dArray = if ($data -is [array]) { $data } else { @($data) }
-                    $dArray | Select-Object -ExpandProperty projectId -ErrorAction SilentlyContinue | ForEach-Object { [void]$CmbProj.Items.Add($_) }
+                    foreach ($pidItem in $projListFast) { [void]$CmbProj.Items.Add($pidItem) }
                     $CmbProj.Enabled = $true; $CmbProj.SelectedIndex = 0
                     if (-not $IsSrc -and -not $Global:LoadingHistory) { $BtnDstRef.Enabled = $true }
                 } else {
@@ -4482,26 +4616,35 @@ function Handle-ProjChange([bool]$IsSrc) {
             $projArg = Get-GcsProjectArg $selectedProj
             $discoveredBuckets = [System.Collections.Generic.List[string]]::new()
             $bucketListErr = ""
-            
-            # Tier 1: gcloud storage buckets list --format=json (StdOut only, ExitCode == 0)
+
+            # Tier 0: Fast GCS JSON API bucket listing (with session cache; works for both Rclone OAuth & gcloud SDK)
             try {
-                $bucketsJson = Execute-Cli-Json -cmdArgs (("storage buckets list {0} --format=json" -f $projArg).Trim()) -isRclone $false
-                if ($bucketsJson) {
-                    $bArray = if ($bucketsJson -is [array]) { $bucketsJson } else { @($bucketsJson) }
-                    foreach ($b in $bArray) {
-                        $bName = if ($b.name) { [string]$b.name } elseif ($b.id) { [string]$b.id } else { $null }
-                        if (-not [string]::IsNullOrWhiteSpace($bName)) {
-                            $bClean = $bName.Trim() -replace '^gs://', '' -replace '/$', ''
-                            if ((Test-ValidGcsBucketName $bClean) -and -not $discoveredBuckets.Contains($bClean)) {
-                                $discoveredBuckets.Add($bClean)
+                foreach ($fb in (Get-GcsBucketsFast $selectedProj)) {
+                    if (-not $discoveredBuckets.Contains($fb)) { $discoveredBuckets.Add($fb) }
+                }
+            } catch {}
+
+            # Tier 1: gcloud storage buckets list --format=json (only if REST API returned none & not ForceRcloneGcs)
+            if ($discoveredBuckets.Count -eq 0 -and -not $Global:AppSettings.ForceRcloneGcs) {
+                try {
+                    $bucketsJson = Execute-Cli-Json -cmdArgs (("storage buckets list {0} --format=json" -f $projArg).Trim()) -isRclone $false
+                    if ($bucketsJson) {
+                        $bArray = if ($bucketsJson -is [array]) { $bucketsJson } else { @($bucketsJson) }
+                        foreach ($b in $bArray) {
+                            $bName = if ($b.name) { [string]$b.name } elseif ($b.id) { [string]$b.id } else { $null }
+                            if (-not [string]::IsNullOrWhiteSpace($bName)) {
+                                $bClean = $bName.Trim() -replace '^gs://', '' -replace '/$', ''
+                                if ((Test-ValidGcsBucketName $bClean) -and -not $discoveredBuckets.Contains($bClean)) {
+                                    $discoveredBuckets.Add($bClean)
+                                }
                             }
                         }
                     }
-                }
-            } catch {}
-            
+                } catch {}
+            }
+
             # Tier 2: gcloud storage buckets list --format="value(name)" (StdOut only, ExitCode == 0)
-            if ($discoveredBuckets.Count -eq 0) {
+            if ($discoveredBuckets.Count -eq 0 -and -not $Global:AppSettings.ForceRcloneGcs) {
                 try {
                     $t2Res = Execute-Cli-Result -cmdArgs (("storage buckets list {0} --format=`"value(name)`"" -f $projArg).Trim()) -isRclone $false
                     if ($t2Res.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($t2Res.StdOut)) {
@@ -4516,9 +4659,9 @@ function Handle-ProjChange([bool]$IsSrc) {
                     }
                 } catch {}
             }
-            
+
             # Tier 3: Legacy gsutil ls -p <project> fallback (StdOut only, ExitCode == 0)
-            if ($discoveredBuckets.Count -eq 0) {
+            if ($discoveredBuckets.Count -eq 0 -and -not $Global:AppSettings.ForceRcloneGcs) {
                 try {
                     $gsBuckets = Execute-Gsutil-Result -cmdArgs "ls -p `"$selectedProj`""
                     if ($gsBuckets.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($gsBuckets.StdOut)) {
@@ -4530,6 +4673,9 @@ function Handle-ProjChange([bool]$IsSrc) {
                         }
                     }
                 } catch {}
+            }
+            if ($discoveredBuckets.Count -gt 0 -and -not $Global:GcsBucketCache.ContainsKey($selectedProj)) {
+                $Global:GcsBucketCache[$selectedProj] = @($discoveredBuckets)
             }
             
             $Form.Cursor = [System.Windows.Forms.Cursors]::Default
