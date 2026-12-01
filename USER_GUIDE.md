@@ -8,7 +8,7 @@
 
 ## Guide Version & Compatibility
 * **Target PowerShell Script**: `data_transfer_tool.ps1`
-* **Application Version**: `v2.1.5`
+* **Application Version**: `v2.1.7`
 * **Last Updated**: December 2026
 
 > **Note on Maintenance**: This document is synchronized directly with `data_transfer_tool.ps1`. Whenever new features, settings, or authentication options are introduced in script version updates, this User Guide is updated accordingly.
@@ -268,6 +268,20 @@ Click **Custom Filters** on the left control panel to open the **Exclusion Filte
 
 ## 6. Changelog
 
+### `v2.1.7` (2026-12-01)
+- **Instant Profile Switching & Context Menu Responsiveness**:
+  - Upgraded `TransferEventStore` with a zero-allocation fast-scan path for large (500k+ row) `_events.csv` files, a pure-C# background loader (`StartAsyncCsvLoad`), and a 10-profile in-memory cache (`$Global:ProfileStoreCache`). Clicking or right-clicking profiles with massive logs now responds instantaneously without freezing the UI thread.
+- **Fixed `Retry Failed Files Only` `is a directory not a file` Error**:
+  - Automatically excludes directory-open errors (`failed to open directory` / `is a directory not a file`) and local directory targets from both `failed_<id>.txt` and `--files-from-raw` retry lists (`ExportFailedPathsFromCsv` and `FilterFailedListFile`), logging a clear warning when inaccessible directories are skipped so all actual failed files retry cleanly.
+- **Per-Run Timestamped Reports & Embedded HTML Report History Dropdown**:
+  - Every run, resume, and retry now writes its own timestamped HTML/CSV/TXT report (`_run`, `_resume`, `_retry`) instead of overwriting prior attempts.
+  - Added a shared per-profile manifest (`<Profile>_history.js`) and an embedded **Report History** `<select>` dropdown directly inside the HTML Audit Report header so users can switch between all current and historical attempts right inside the browser.
+
+### `v2.1.6` (2026-12-01)
+- **Fixed False "No retryable failed file paths were found" Prompt on `Retry Failed Files Only` CSV Fallback**:
+  - Replaced the PowerShell CSV fallback loop (which failed silently on private `ParseCsvLine` visibility and PowerShell 5.1 `ArrayList.ToArray()` overload mismatch) with a fast native C# `[DataTransferTool.TransferEventStore]::ExportFailedPathsFromCsv()` method and made `ParseCsvLine` `public`.
+  - Extracts, normalizes, and deduplicates `FAILED` file paths from 500k+ row `_events.csv` logs in milliseconds using `FileShare.ReadWrite` and UTF-8 without BOM.
+
 ### `v2.1.5` (2026-12-01)
 - **Fixed Grayed-Out `Retry Failed Files Only` After Resume**:
   - Updated `TransferEventStore.OpenStreams` to preserve existing failed paths (`FileMode.Append` with `FileShare.ReadWrite`) on resumed runs instead of truncating `failed_<id>.txt` to 0 bytes.
@@ -385,7 +399,7 @@ Click **Custom Filters** on the left control panel to open the **Exclusion Filte
 ## Guide Maintenance Policy
 
 This `USER_GUIDE.md` is maintained in sync with `data_transfer_tool.ps1`. Whenever a new version of the PowerShell script is released:
-1. The **Version & Compatibility** header in this guide and the version/executable references in **all markdown files** (`README.md`, `USER_GUIDE.md`, `architecture.md`, `admin-guide.md`, and `developer-guide.md`) are updated to match the latest build package version (e.g., `v2.1.5`), incrementing the patch/minor version after bug fixes.
+1. The **Version & Compatibility** header in this guide and the version/executable references in **all markdown files** (`README.md`, `USER_GUIDE.md`, `architecture.md`, `admin-guide.md`, and `developer-guide.md`) are updated to match the latest build package version (e.g., `v2.1.7`), incrementing the patch/minor version after bug fixes.
 2. A dated entry summarizing all bug fixes and enhancements is added under **Section 6. Changelog**.
 3. **Real Sanitized Screenshots Only**: Visuals in `docs/images/` must always be real screenshots of the application rendered with **example profiles and example log data** (never real profile names, internal bucket names, credentials, or production report logs).
 4. Any new configuration parameters, UI controls, CLI flags, or authentication mechanisms are added to the corresponding sections.

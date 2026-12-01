@@ -1,4 +1,4 @@
-# Data Transfer Tool — Developer Guide (`v2.1.5`)
+# Data Transfer Tool — Developer Guide (`v2.1.7`)
 
 > **NOAA Scientific Product Disclaimer**
 >
@@ -11,7 +11,7 @@
 ```text
 nwc-data-transfer-tool-repo/
 ├── data_transfer_tool.ps1       # Monolithic WinForms + CLI + C# Add-Type application (~5,500 lines)
-├── DataTransferTool_v2.1.5.exe  # Compiled STA Windows executable (built via ps2exe)
+├── DataTransferTool_v2.1.7.exe  # Compiled STA Windows executable (built via ps2exe)
 ├── network_transfer.ico         # Application icon embedded in EXE and WinForms
 ├── README.md                    # Repository overview and feature documentation
 ├── USER_GUIDE.md                # End-user guide and dated Changelog (Section 6)
@@ -97,7 +97,7 @@ Select-String -Path data_transfer_tool.ps1, USER_GUIDE.md, README.md, architectu
 ### 5.2 Compiling the Standalone Executable (`ps2exe`)
 Always compile using **Windows PowerShell 5.1** (`powershell.exe`, not `pwsh`) with `-STA -noConsole`:
 ```powershell
-powershell.exe -NoProfile -Command "Import-Module ps2exe -ErrorAction Stop; Invoke-PS2EXE -inputFile 'data_transfer_tool.ps1' -outputFile 'DataTransferTool_v2.1.5.exe' -iconFile 'network_transfer.ico' -title 'Data Transfer Tool v2.1.5' -product 'Data Transfer Tool' -version '2.1.5.0' -STA -noConsole"
+powershell.exe -NoProfile -Command "Import-Module ps2exe -ErrorAction Stop; Invoke-PS2EXE -inputFile 'data_transfer_tool.ps1' -outputFile 'DataTransferTool_v2.1.7.exe' -iconFile 'network_transfer.ico' -title 'Data Transfer Tool v2.1.7' -product 'Data Transfer Tool' -version '2.1.7.0' -STA -noConsole"
 ```
 
 ### 5.3 Documentation Sync Checklist

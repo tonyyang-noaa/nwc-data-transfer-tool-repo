@@ -156,7 +156,7 @@ namespace DataTransferTool {
             } else if (ev.Status == "FAILED") {
                 FailedCount++;
                 if (_failures.Count < _maxFailures) _failures.Add(ev);
-                if (!string.IsNullOrEmpty(relPathForRetry) && _failedPathSet.Count < _maxFailedPaths) {
+                if (!string.IsNullOrEmpty(relPathForRetry) && !IsDirectoryFailureReason(ev.Reason) && _failedPathSet.Count < _maxFailedPaths) {
                     if (_failedPathSet.Add(relPathForRetry) && _failedPathWriter != null) {
                         _failedPathWriter.WriteLine(relPathForRetry);
                     }
@@ -299,22 +299,132 @@ namespace DataTransferTool {
             return sb.ToString();
         }
 
+        public static int AsyncRequestId = 0;
+        public static volatile int AsyncCompletedId = 0;
+        public static TransferEventStore AsyncResultStore = null;
+        public static string AsyncResultCacheKey = "";
+        public static string AsyncResultProfileId = "";
+        private static readonly object _asyncLock = new object();
+
+        public static int StartAsyncCsvLoad(string csvPath, int maxRows, string profileId, string cacheKey) {
+            int reqId = System.Threading.Interlocked.Increment(ref AsyncRequestId);
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate {
+                try {
+                    if (reqId != AsyncRequestId) return;
+                    var st = new TransferEventStore(maxRows > 0 ? maxRows : 2500, 10000);
+                    st.LoadFromCsv(csvPath, maxRows);
+                    if (reqId != AsyncRequestId) return;
+                    lock (_asyncLock) {
+                        if (reqId == AsyncRequestId) {
+                            AsyncResultStore = st;
+                            AsyncResultCacheKey = cacheKey ?? "";
+                            AsyncResultProfileId = profileId ?? "";
+                            AsyncCompletedId = reqId;
+                        }
+                    }
+                } catch {
+                    lock (_asyncLock) {
+                        if (reqId == AsyncRequestId) {
+                            AsyncResultStore = new TransferEventStore(maxRows > 0 ? maxRows : 2500, 10000);
+                            AsyncResultCacheKey = "";
+                            AsyncResultProfileId = profileId ?? "";
+                            AsyncCompletedId = reqId;
+                        }
+                    }
+                }
+            });
+            return reqId;
+        }
+
+        private static bool IsDirectoryFailureReason(string reason) {
+            if (string.IsNullOrEmpty(reason)) return false;
+            return reason.IndexOf("failed to open directory", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   reason.IndexOf("is a directory not a file", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private static long FastExtractCsvSizeBytes(string line) {
+            int commas = 0;
+            bool inQuotes = false;
+            int start = -1;
+            for (int i = 0; i < line.Length; i++) {
+                char c = line[i];
+                if (inQuotes) {
+                    if (c == '"') {
+                        if (i + 1 < line.Length && line[i + 1] == '"') i++;
+                        else inQuotes = false;
+                    }
+                } else {
+                    if (c == '"') inQuotes = true;
+                    else if (c == ',') {
+                        commas++;
+                        if (commas == 3) start = i + 1;
+                        else if (commas == 4 && start >= 0) {
+                            long val = 0;
+                            long.TryParse(line.Substring(start, i - start), out val);
+                            return val;
+                        }
+                    }
+                }
+            }
+            return 0;
+        }
+
         public int LoadFromCsv(string csvPath, int maxRows) {
             Reset();
             if (string.IsNullOrEmpty(csvPath) || !File.Exists(csvPath)) return 0;
             int loaded = 0;
-            using (var sr = new StreamReader(csvPath, Encoding.UTF8)) {
+            int cap = maxRows > 0 ? maxRows : _capacity;
+            using (var fs = new FileStream(csvPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            using (var sr = new StreamReader(fs, Encoding.UTF8, true, 65536)) {
                 string header = sr.ReadLine();
                 string line;
                 while ((line = sr.ReadLine()) != null) {
-                    if (string.IsNullOrWhiteSpace(line)) continue;
-                    string[] cols = ParseCsvLine(line);
-                    if (cols.Length < 7) continue;
-                    long sz = 0;
-                    long.TryParse(cols[3], out sz);
-                    AddEvent(cols[0], cols[1], cols[2], sz, cols[5], cols[6], null);
-                    loaded++;
-                    if (maxRows > 0 && loaded >= maxRows && _failures.Count >= _maxFailures) break;
+                    if (line.Length == 0) continue;
+                    if (loaded < cap) {
+                        string[] cols = ParseCsvLine(line);
+                        if (cols.Length < 7) continue;
+                        long sz = 0;
+                        long.TryParse(cols[3], out sz);
+                        AddEvent(cols[0], cols[1], cols[2], sz, cols[5], cols[6], null);
+                        loaded++;
+                    } else {
+                        // Fast zero-allocation scan once ring buffer is full: only full-parse FAILED/WARNING rows
+                        if (line.IndexOf(",FAILED,", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            line.IndexOf(",WARNING,", StringComparison.OrdinalIgnoreCase) >= 0) {
+                            string[] cols = ParseCsvLine(line);
+                            if (cols.Length >= 7) {
+                                string st = cols[1];
+                                if (string.Equals(st, "FAILED", StringComparison.OrdinalIgnoreCase)) {
+                                    TotalEvents++;
+                                    FailedCount++;
+                                    if (_failures.Count < _maxFailures) {
+                                        var fev = new TransferEvent { Time = cols[0], Status = "FAILED", File = cols[2], SizeBytes = 0, SizeHuman = "", Speed = cols[5], Reason = cols[6] };
+                                        _failures.Add(fev);
+                                    }
+                                    continue;
+                                } else if (string.Equals(st, "WARNING", StringComparison.OrdinalIgnoreCase)) {
+                                    TotalEvents++;
+                                    WarningCount++;
+                                    if (_failures.Count < _maxFailures) {
+                                        var wev = new TransferEvent { Time = cols[0], Status = "WARNING", File = cols[2], SizeBytes = 0, SizeHuman = "", Speed = cols[5], Reason = cols[6] };
+                                        _failures.Add(wev);
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        if (line.IndexOf(",COPIED,", StringComparison.OrdinalIgnoreCase) >= 0) {
+                            TotalEvents++;
+                            CopiedCount++;
+                            long sz = FastExtractCsvSizeBytes(line);
+                            if (sz > 0) TotalBytesCopied += sz;
+                        } else if (line.IndexOf(",SKIPPED,", StringComparison.OrdinalIgnoreCase) >= 0) {
+                            TotalEvents++;
+                            SkippedCount++;
+                        } else {
+                            TotalEvents++;
+                        }
+                    }
                 }
             }
             Dirty = true;
@@ -336,7 +446,7 @@ namespace DataTransferTool {
             return s;
         }
 
-        private static string[] ParseCsvLine(string line) {
+        public static string[] ParseCsvLine(string line) {
             var res = new List<string>(7);
             var sb = new StringBuilder();
             bool inQuotes = false;
@@ -355,6 +465,91 @@ namespace DataTransferTool {
             }
             res.Add(sb.ToString());
             return res.ToArray();
+        }
+
+        private static bool IsLocalDirectoryTarget(string localSrcRoot, string relPath) {
+            if (string.IsNullOrEmpty(localSrcRoot) || string.IsNullOrEmpty(relPath)) return false;
+            try {
+                string full = Path.Combine(localSrcRoot, relPath.Replace('/', '\\'));
+                return Directory.Exists(full);
+            } catch {
+                return false;
+            }
+        }
+
+        private static bool IsSentinelTarget(string fRel) {
+            if (string.IsNullOrEmpty(fRel)) return true;
+            if (fRel.StartsWith("(") && fRel.EndsWith(")")) return true;
+            if (fRel.StartsWith("GCS bucket", StringComparison.OrdinalIgnoreCase) ||
+                fRel.StartsWith("Google drive root", StringComparison.OrdinalIgnoreCase) ||
+                fRel.StartsWith("Local file system", StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
+
+        public static int ExportFailedPathsFromCsv(string csvPath, string outPath) {
+            int ignored;
+            return ExportFailedPathsFromCsv(csvPath, outPath, "", out ignored);
+        }
+
+        public static int ExportFailedPathsFromCsv(string csvPath, string outPath, string localSrcRoot, out int skippedDirs) {
+            skippedDirs = 0;
+            if (string.IsNullOrEmpty(csvPath) || string.IsNullOrEmpty(outPath) || !File.Exists(csvPath)) return 0;
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var seenDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var list = new List<string>();
+            using (var fs = new FileStream(csvPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            using (var sr = new StreamReader(fs, Encoding.UTF8, true, 65536)) {
+                sr.ReadLine(); // skip header
+                string line;
+                while ((line = sr.ReadLine()) != null) {
+                    if (line.Length == 0 || line.IndexOf(",FAILED,", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                    string[] cols = ParseCsvLine(line);
+                    if (cols.Length < 3 || !string.Equals(cols[1], "FAILED", StringComparison.OrdinalIgnoreCase)) continue;
+                    string fRel = (cols[2] ?? "").Trim();
+                    string reason = cols.Length >= 7 ? (cols[6] ?? "") : "";
+                    if (IsSentinelTarget(fRel)) continue;
+                    fRel = fRel.Replace('\\', '/').TrimStart('/');
+                    if (fRel.Length == 0) continue;
+                    if (IsDirectoryFailureReason(reason) || IsLocalDirectoryTarget(localSrcRoot, fRel)) {
+                        if (seenDirs.Add(fRel)) skippedDirs++;
+                        continue;
+                    }
+                    if (seen.Add(fRel)) list.Add(fRel);
+                }
+            }
+            if (list.Count == 0) return 0;
+            using (var sw = new StreamWriter(outPath, false, new UTF8Encoding(false))) {
+                for (int i = 0; i < list.Count; i++) sw.WriteLine(list[i]);
+            }
+            return list.Count;
+        }
+
+        public static int FilterFailedListFile(string inPath, string outPath, string localSrcRoot, out int skippedDirs) {
+            skippedDirs = 0;
+            if (string.IsNullOrEmpty(inPath) || string.IsNullOrEmpty(outPath) || !File.Exists(inPath)) return 0;
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var seenDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var list = new List<string>();
+            using (var fs = new FileStream(inPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            using (var sr = new StreamReader(fs, Encoding.UTF8)) {
+                string line;
+                while ((line = sr.ReadLine()) != null) {
+                    string fRel = (line ?? "").Trim();
+                    if (IsSentinelTarget(fRel)) continue;
+                    fRel = fRel.Replace('\\', '/').TrimStart('/');
+                    if (fRel.Length == 0) continue;
+                    if (IsLocalDirectoryTarget(localSrcRoot, fRel)) {
+                        if (seenDirs.Add(fRel)) skippedDirs++;
+                        continue;
+                    }
+                    if (seen.Add(fRel)) list.Add(fRel);
+                }
+            }
+            if (list.Count == 0) return 0;
+            using (var sw = new StreamWriter(outPath, false, new UTF8Encoding(false))) {
+                for (int i = 0; i < list.Count; i++) sw.WriteLine(list[i]);
+            }
+            return list.Count;
         }
 
         public static string FormatBytes(long bytes) {
@@ -918,7 +1113,7 @@ function Save-Tasks { $Global:Tasks | ConvertTo-Json -Depth 10 | Out-File -Liter
 
 # --- 2. GUI INITIALIZATION (PROFILE MANAGER DESKTOP ARCHITECTURE v2.0.0) ---
 $Form = New-Object System.Windows.Forms.Form
-$Global:AppVersion = "2.1.5"
+$Global:AppVersion = "2.1.7"
 $Form.Text = "Data Transfer Tool v$($Global:AppVersion)"
 $ScreenArea = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
 $AppWidth = 1280; $AppHeight = if ($ScreenArea.Height -lt 850) { [math]::Max(720, $ScreenArea.Height - 50) } else { 840 }
@@ -1707,6 +1902,87 @@ $ChkShowSkipped.Add_CheckedChanged({ Refresh-DetailsGrid $false })
 $ChkShowFailed.Add_CheckedChanged({ Refresh-DetailsGrid $false })
 $TxtLogSearch.Add_TextChanged({ Refresh-DetailsGrid $false })
 
+function Update-ProfileReportHistoryManifest {
+    param(
+        [string]$HtmlPath,
+        [string]$TaskName,
+        [string]$RunType = "Run",
+        [string]$Status = "Completed",
+        [long]$CopiedCount = 0,
+        [long]$FailedCount = 0
+    )
+    if ([string]::IsNullOrWhiteSpace($HtmlPath)) { return "[]" }
+    try {
+        $dir = [System.IO.Path]::GetDirectoryName($HtmlPath)
+        $curFile = [System.IO.Path]::GetFileName($HtmlPath)
+        $cleanName = $TaskName -replace '[\\/:*?"<>|]', '_'
+        if ([string]::IsNullOrWhiteSpace($dir) -or [string]::IsNullOrWhiteSpace($cleanName)) { return "[]" }
+        $manifestPath = Join-Path $dir "${cleanName}_history.js"
+
+        $byFile = @{}
+        if ([System.IO.File]::Exists($manifestPath)) {
+            try {
+                $rawJs = [System.IO.File]::ReadAllText($manifestPath, [System.Text.Encoding]::UTF8).Trim()
+                $eqIdx = $rawJs.IndexOf('=')
+                if ($eqIdx -ge 0) {
+                    $jsonPart = $rawJs.Substring($eqIdx + 1).Trim().TrimEnd(';')
+                    $parsed = $jsonPart | ConvertFrom-Json
+                    foreach ($item in @($parsed)) {
+                        if ($item -and $item.file -and [System.IO.File]::Exists((Join-Path $dir $item.file))) {
+                            $byFile[$item.file.ToLowerInvariant()] = [ordered]@{
+                                file = [string]$item.file
+                                label = [string]$item.label
+                                sortKey = if ($item.PSObject.Properties['sortKey']) { [string]$item.sortKey } else { [string]$item.file }
+                            }
+                        }
+                    }
+                }
+            } catch {}
+        }
+
+        # Auto-discover any existing historical HTML reports for this profile in the log directory
+        if ([System.IO.Directory]::Exists($dir)) {
+            foreach ($fPath in [System.IO.Directory]::GetFiles($dir, "${cleanName}_*.html")) {
+                $fn = [System.IO.Path]::GetFileName($fPath)
+                $key = $fn.ToLowerInvariant()
+                if (-not $byFile.ContainsKey($key)) {
+                    $fi = New-Object System.IO.FileInfo($fPath)
+                    $tsLbl = $fi.LastWriteTime.ToString("yyyy-MM-dd HH:mm:ss")
+                    $tagLbl = if ($fn -match '_retry\.html$') { "Retry Failed" } elseif ($fn -match '_resume\.html$') { "Resume" } else { "Transfer Run" }
+                    $byFile[$key] = [ordered]@{
+                        file = $fn
+                        label = "$tsLbl - $tagLbl"
+                        sortKey = $fi.LastWriteTime.ToString("yyyyMMddHHmmss") + "_" + $fn
+                    }
+                }
+            }
+        }
+
+        $nowTs = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+        $nowSort = (Get-Date -Format "yyyyMMddHHmmss") + "_" + $curFile
+        $rt = if ([string]::IsNullOrWhiteSpace($RunType)) { "Run" } else { $RunType }
+        $curLabel = "$nowTs - $rt ($Status | Copied: $CopiedCount, Failed: $FailedCount)"
+        $byFile[$curFile.ToLowerInvariant()] = [ordered]@{
+            file = $curFile
+            label = $curLabel
+            sortKey = $nowSort
+        }
+
+        $sorted = @($byFile.Values | Sort-Object -Property sortKey -Descending)
+        $jsonArr = if ($sorted.Count -eq 0) {
+            "[]"
+        } elseif ($sorted.Count -eq 1) {
+            "[" + ($sorted[0] | ConvertTo-Json -Compress) + "]"
+        } else {
+            ($sorted | ConvertTo-Json -Compress)
+        }
+        [System.IO.File]::WriteAllText($manifestPath, ("window.DTT_REPORT_HISTORY=" + $jsonArr + ";"), (New-Object System.Text.UTF8Encoding $false))
+        return $jsonArr
+    } catch {
+        return "[]"
+    }
+}
+
 function Write-HtmlAuditReport {
     param(
         [string]$HtmlPath,
@@ -1726,13 +2002,15 @@ function Write-HtmlAuditReport {
         [long]$SkippedCount,
         [long]$FailedCount,
         [long]$TotalBytesCopied,
-        $Store = $null
+        $Store = $null,
+        [string]$RunType = "Full Run"
     )
     if ([string]::IsNullOrWhiteSpace($HtmlPath)) { return }
     $evStore = if ($Store) { $Store } else { $Global:EventStore }
     $enc = [System.Net.WebUtility]
     $eTask = $enc::HtmlEncode($TaskName)
     $eStatus = $enc::HtmlEncode($Status)
+    $eRunType = $enc::HtmlEncode($RunType)
     $eEngine = $enc::HtmlEncode($EngineName)
     $eSrc = $enc::HtmlEncode($SourceDesc)
     $eDst = $enc::HtmlEncode($DestDesc)
@@ -1740,6 +2018,10 @@ function Write-HtmlAuditReport {
     $badgeClass = if ($Status -eq "Completed") { "ok" } elseif ($Status -eq "Running") { "run" } elseif ($Status -eq "Paused" -or $Status -eq "Aborted") { "warn" } else { "err" }
     $csvUri = if ($CsvPath) { "file:///" + ($CsvPath -replace '\\', '/') } else { "" }
     $txtUri = if ($TxtPath) { "file:///" + ($TxtPath -replace '\\', '/') } else { "" }
+    $cleanName = $TaskName -replace '[\\/:*?"<>|]', '_'
+    $curHtmlFile = [System.IO.Path]::GetFileName($HtmlPath)
+    $histJsFile = "${cleanName}_history.js"
+    $histFallbackJson = Update-ProfileReportHistoryManifest -HtmlPath $HtmlPath -TaskName $TaskName -RunType $RunType -Status $Status -CopiedCount $CopiedCount -FailedCount $FailedCount
 
     [long]$totalEvents = 0
     $failures = $null
@@ -1748,9 +2030,10 @@ function Write-HtmlAuditReport {
 
     $sb = New-Object System.Text.StringBuilder 131072
     [void]$sb.AppendLine('<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Transfer Report - ' + $eTask + '</title>')
-    [void]$sb.AppendLine('<style>body{font-family:Segoe UI,Arial,sans-serif;margin:20px;background:#f4f6f9;color:#1f2937}h1{margin:0 0 8px;font-size:22px}h2{margin:18px 0 8px;font-size:16px}.badge{display:inline-block;padding:3px 10px;border-radius:12px;font-size:12px;font-weight:700;color:#fff}.ok{background:#15803d}.run{background:#2563eb}.warn{background:#d97706}.err{background:#dc2626}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin:14px 0}.card{background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:10px 14px}.card.click{cursor:pointer;transition:border-color .15s}.card.click:hover{border-color:#2563eb}.card .k{font-size:11px;color:#6b7280;text-transform:uppercase}.card .v{font-size:18px;font-weight:700;margin-top:3px}.meta{background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:12px 16px;font-size:13px;line-height:1.6}details.errbox{background:#fff;border:1px solid #fecaca;border-radius:8px;padding:8px 12px;margin:12px 0}details.errbox summary{cursor:pointer;font-weight:700;color:#b91c1c;font-size:14px;padding:4px 0}.bar{margin:12px 0 8px;display:flex;gap:10px;align-items:center;flex-wrap:wrap;background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:10px 12px}.chkgrp{display:flex;gap:10px;align-items:center;font-size:12px;font-weight:600;padding-right:8px;border-right:1px solid #e5e7eb}.chkgrp label{display:inline-flex;align-items:center;gap:4px;cursor:pointer;white-space:nowrap}.pill{border:1px solid #cbd5e1;background:#fff;padding:4px 10px;border-radius:14px;cursor:pointer;font-size:12px;font-weight:600}.pill.active{background:#1d4ed8;color:#fff;border-color:#1d4ed8}input[type=search],select{padding:5px 10px;border:1px solid #cbd5e1;border-radius:6px;font-size:12px}input[type=search]{min-width:260px}.pager{display:flex;gap:8px;align-items:center;margin:8px 0;font-size:12px;flex-wrap:wrap}.pbtn{border:1px solid #cbd5e1;background:#fff;padding:4px 10px;border-radius:5px;cursor:pointer;font-size:12px}.pbtn:disabled{opacity:.45;cursor:default}table{width:100%;border-collapse:collapse;background:#fff;border:1px solid #e5e7eb;font-size:12px}th,td{padding:7px 10px;border-bottom:1px solid #e5e7eb;text-align:left;vertical-align:top}th{background:#f8fafc;position:sticky;top:0;z-index:1}th.sort{cursor:pointer;user-select:none}th.sort:hover{background:#e2e8f0}.col-nw{white-space:nowrap;width:1%;padding-left:12px;padding-right:16px}.col-path{min-width:260px;word-break:break-word}.s-COPIED{color:#15803d;font-weight:700}.s-SKIPPED{color:#6b7280;font-weight:600}.s-FAILED{color:#dc2626;font-weight:700}.s-WARNING{color:#d97706;font-weight:700}.arr{margin-left:4px;font-size:10px;color:#1d4ed8}</style></head><body>')
-    [void]$sb.AppendLine("<h1>Data Transfer Audit Report: $eTask <span class=`"badge $badgeClass`">$eStatus</span></h1>")
-    [void]$sb.AppendLine("<div class=`"meta`"><b>Generated:</b> $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') &nbsp;|&nbsp; <b>Engine:</b> $eEngine &nbsp;|&nbsp; <b>Exit Code:</b> $ExitCode &nbsp;|&nbsp; <b>Resume Sessions:</b> $ResumeCount<br><b>Source:</b> $eSrc<br><b>Destination:</b> $eDst<br><b>Audit Files:</b> <a href=`"$csvUri`">Full CSV Event Log</a> &nbsp;|&nbsp; <a href=`"$txtUri`">Raw Text Log</a> &nbsp;|&nbsp; <b>Total Retained Events:</b> $totalEvents</div>")
+    [void]$sb.AppendLine('<script src="' + $enc::HtmlEncode($histJsFile) + '"></script>')
+    [void]$sb.AppendLine('<style>body{font-family:Segoe UI,Arial,sans-serif;margin:20px;background:#f4f6f9;color:#1f2937}.hdr{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:8px}.hist-wrap{display:flex;align-items:center;gap:8px;background:#fff;border:1px solid #cbd5e1;border-radius:8px;padding:6px 10px;font-size:12px}.hist-wrap select{min-width:260px;max-width:460px;font-weight:600;color:#1f2937}h1{margin:0;font-size:22px}h2{margin:18px 0 8px;font-size:16px}.badge{display:inline-block;padding:3px 10px;border-radius:12px;font-size:12px;font-weight:700;color:#fff}.ok{background:#15803d}.run{background:#2563eb}.warn{background:#d97706}.err{background:#dc2626}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin:14px 0}.card{background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:10px 14px}.card.click{cursor:pointer;transition:border-color .15s}.card.click:hover{border-color:#2563eb}.card .k{font-size:11px;color:#6b7280;text-transform:uppercase}.card .v{font-size:18px;font-weight:700;margin-top:3px}.meta{background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:12px 16px;font-size:13px;line-height:1.6}details.errbox{background:#fff;border:1px solid #fecaca;border-radius:8px;padding:8px 12px;margin:12px 0}details.errbox summary{cursor:pointer;font-weight:700;color:#b91c1c;font-size:14px;padding:4px 0}.bar{margin:12px 0 8px;display:flex;gap:10px;align-items:center;flex-wrap:wrap;background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:10px 12px}.chkgrp{display:flex;gap:10px;align-items:center;font-size:12px;font-weight:600;padding-right:8px;border-right:1px solid #e5e7eb}.chkgrp label{display:inline-flex;align-items:center;gap:4px;cursor:pointer;white-space:nowrap}.pill{border:1px solid #cbd5e1;background:#fff;padding:4px 10px;border-radius:14px;cursor:pointer;font-size:12px;font-weight:600}.pill.active{background:#1d4ed8;color:#fff;border-color:#1d4ed8}input[type=search],select{padding:5px 10px;border:1px solid #cbd5e1;border-radius:6px;font-size:12px}input[type=search]{min-width:260px}.pager{display:flex;gap:8px;align-items:center;margin:8px 0;font-size:12px;flex-wrap:wrap}.pbtn{border:1px solid #cbd5e1;background:#fff;padding:4px 10px;border-radius:5px;cursor:pointer;font-size:12px}.pbtn:disabled{opacity:.45;cursor:default}table{width:100%;border-collapse:collapse;background:#fff;border:1px solid #e5e7eb;font-size:12px}th,td{padding:7px 10px;border-bottom:1px solid #e5e7eb;text-align:left;vertical-align:top}th{background:#f8fafc;position:sticky;top:0;z-index:1}th.sort{cursor:pointer;user-select:none}th.sort:hover{background:#e2e8f0}.col-nw{white-space:nowrap;width:1%;padding-left:12px;padding-right:16px}.col-path{min-width:260px;word-break:break-word}.s-COPIED{color:#15803d;font-weight:700}.s-SKIPPED{color:#6b7280;font-weight:600}.s-FAILED{color:#dc2626;font-weight:700}.s-WARNING{color:#d97706;font-weight:700}.arr{margin-left:4px;font-size:10px;color:#1d4ed8}</style></head><body>')
+    [void]$sb.AppendLine("<div class=`"hdr`"><h1>Data Transfer Audit Report: $eTask <span class=`"badge $badgeClass`">$eStatus</span></h1><div class=`"hist-wrap`" id=`"histWrap`" style=`"display:none`"><label for=`"histSel`"><b>Report History:</b></label><select id=`"histSel`" onchange=`"if(this.value &amp;&amp; this.value!==CUR_HTML) window.location.href=this.value;`"></select></div></div>")
+    [void]$sb.AppendLine("<div class=`"meta`"><b>Generated:</b> $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') &nbsp;|&nbsp; <b>Run Type:</b> $eRunType &nbsp;|&nbsp; <b>Engine:</b> $eEngine &nbsp;|&nbsp; <b>Exit Code:</b> $ExitCode &nbsp;|&nbsp; <b>Resume Sessions:</b> $ResumeCount<br><b>Source:</b> $eSrc<br><b>Destination:</b> $eDst<br><b>Audit Files:</b> <a href=`"$csvUri`">Full CSV Event Log</a> &nbsp;|&nbsp; <a href=`"$txtUri`">Raw Text Log</a> &nbsp;|&nbsp; <b>Total Retained Events:</b> $totalEvents</div>")
     [void]$sb.AppendLine("<div class=`"grid`"><div class=`"card`"><div class=`"k`">Duration</div><div class=`"v`">$DurationStr</div></div><div class=`"card click`" title=`"Filter Copied Only`" onclick=`"quickMode('COPIED')`"><div class=`"k`">Copied</div><div class=`"v`" style=`"color:#15803d`">$CopiedCount ($eBytes)</div></div><div class=`"card click`" title=`"Filter Skipped Only`" onclick=`"quickMode('SKIPPED')`"><div class=`"k`">Skipped</div><div class=`"v`" style=`"color:#6b7280`">$SkippedCount</div></div><div class=`"card click`" title=`"Filter Failed / Warn Only`" onclick=`"quickMode('FAILED')`"><div class=`"k`">Failed</div><div class=`"v`" style=`"color:#dc2626`">$FailedCount</div></div><div class=`"card`"><div class=`"k`">Avg Speed</div><div class=`"v`">$($enc::HtmlEncode($AvgSpeed))</div></div><div class=`"card click`" title=`"Show All Objects`" onclick=`"quickMode('ALL')`"><div class=`"k`">Source Items</div><div class=`"v`">$TotalSourceItems</div></div></div>")
 
     if ($failures.Count -gt 0) {
@@ -1761,11 +2044,12 @@ function Write-HtmlAuditReport {
         [void]$sb.AppendLine("</tbody></table></details>")
     }
 
+    $jsCurHtml = ($curHtmlFile | ConvertTo-Json -Compress)
     [void]$sb.AppendLine('<h2>Transfer Event Details (All Retained Objects)</h2>')
     [void]$sb.AppendLine('<div class="bar"><div class="chkgrp"><label><input type="checkbox" id="cCop" checked onchange="syncChecks()"> Copied</label><label><input type="checkbox" id="cSkp" checked onchange="syncChecks()"> Skipped</label><label><input type="checkbox" id="cFail" checked onchange="syncChecks()"> Failed / Warn</label></div><button class="pill active" id="pillALL" onclick="quickMode(''ALL'')">All</button><button class="pill" id="pillCOPIED" onclick="quickMode(''COPIED'')">Copied Only</button><button class="pill" id="pillSKIPPED" onclick="quickMode(''SKIPPED'')">Skipped Only</button><button class="pill" id="pillFAILED" onclick="quickMode(''FAILED'')">Failed Only</button><input id="q" type="search" placeholder="Filter file path, reason, status, or time..." oninput="onQ()"><button class="pbtn" onclick="clearQ()">Clear</button><select id="ps" onchange="onPs()"><option value="250">250 / page</option><option value="500" selected>500 / page</option><option value="1000">1000 / page</option></select><span id="cnt" style="font-size:12px;color:#4b5563;font-weight:600"></span></div>')
     [void]$sb.AppendLine('<div class="pager"><button class="pbtn" id="pFirst" onclick="go(1)">&laquo; First</button><button class="pbtn" id="pPrev" onclick="go(pg-1)">&lsaquo; Prev</button><span id="pInfo"></span><button class="pbtn" id="pNext" onclick="go(pg+1)">Next &rsaquo;</button><button class="pbtn" id="pLast" onclick="go(maxPg)">Last &raquo;</button></div>')
     [void]$sb.AppendLine('<table id="tbl"><thead><tr><th class="col-nw sort" onclick="sortBy(0)">Time<span class="arr" id="a0"></span></th><th class="col-nw sort" onclick="sortBy(1)">Status<span class="arr" id="a1"></span></th><th class="col-path sort" onclick="sortBy(2)">File / Object<span class="arr" id="a2"></span></th><th class="col-nw sort" onclick="sortBy(3)">Size<span class="arr" id="a3"></span></th><th class="col-nw sort" onclick="sortBy(4)">Speed<span class="arr" id="a4"></span></th><th class="col-path sort" onclick="sortBy(5)">Reason<span class="arr" id="a5"></span></th></tr></thead><tbody id="tb"></tbody></table>')
-    [void]$sb.AppendLine('<script>var DATA=' + $jsDataPayload + ';var q="",pg=1,ps=500,filt=DATA,maxPg=1,sortCol=-1,sortAsc=true;function esc(s){return String(s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");}function parseNum(s){var m=String(s||"").match(/([\d.]+)\s*(TB|GB|MB|KB|B)/i);if(!m)return -1;var v=parseFloat(m[1]),u=m[2].toUpperCase();var mult={B:1,KB:1024,MB:1048576,GB:1073741824,TB:1099511627776}[u]||1;return v*mult;}function updatePills(){var c=document.getElementById("cCop").checked,s=document.getElementById("cSkp").checked,f=document.getElementById("cFail").checked;document.querySelectorAll(".pill").forEach(function(p){p.classList.remove("active")});if(c&&s&&f)document.getElementById("pillALL").classList.add("active");else if(c&&!s&&!f)document.getElementById("pillCOPIED").classList.add("active");else if(!c&&s&&!f)document.getElementById("pillSKIPPED").classList.add("active");else if(!c&&!s&&f)document.getElementById("pillFAILED").classList.add("active");}function quickMode(m){document.getElementById("cCop").checked=(m==="ALL"||m==="COPIED");document.getElementById("cSkp").checked=(m==="ALL"||m==="SKIPPED");document.getElementById("cFail").checked=(m==="ALL"||m==="FAILED");updatePills();rebuild();}function syncChecks(){updatePills();rebuild();}function sortBy(col){if(sortCol===col)sortAsc=!sortAsc;else{sortCol=col;sortAsc=true;}for(var i=0;i<6;i++){document.getElementById("a"+i).innerHTML=(i===sortCol)?(sortAsc?"&#9650;":"&#9660;"):"";}applySort();pg=1;render();}function applySort(){if(sortCol<0)return;var c=sortCol,d=sortAsc?1:-1;filt.sort(function(a,b){if(c===3||c===4){return (parseNum(a[c])-parseNum(b[c]))*d;}var sa=String(a[c]||"").toLowerCase(),sb=String(b[c]||"").toLowerCase();return sa<sb?-d:(sa>sb?d:0);});}function rebuild(){var c=document.getElementById("cCop").checked,s=document.getElementById("cSkp").checked,f=document.getElementById("cFail").checked,ql=q.toLowerCase();filt=[];for(var i=0;i<DATA.length;i++){var r=DATA[i],st=r[1];var ok=(st==="COPIED"&&c)||(st==="SKIPPED"&&s)||((st==="FAILED"||st==="WARNING")&&f);if(!ok)continue;if(ql&&(r[2].toLowerCase().indexOf(ql)<0&&r[5].toLowerCase().indexOf(ql)<0&&r[1].toLowerCase().indexOf(ql)<0&&r[0].toLowerCase().indexOf(ql)<0))continue;filt.push(r);}applySort();pg=1;render();}function render(){maxPg=Math.max(1,Math.ceil(filt.length/ps));if(pg>maxPg)pg=maxPg;if(pg<1)pg=1;var s=(pg-1)*ps,e=Math.min(filt.length,s+ps),h=[];for(var i=s;i<e;i++){var r=filt[i];h.push("<tr><td class=\"col-nw\">"+esc(r[0])+"</td><td class=\"col-nw s-"+esc(r[1])+"\">"+esc(r[1])+"</td><td class=\"col-path\">"+esc(r[2])+"</td><td class=\"col-nw\">"+esc(r[3])+"</td><td class=\"col-nw\">"+esc(r[4])+"</td><td class=\"col-path\">"+esc(r[5])+"</td></tr>");}document.getElementById("tb").innerHTML=h.join("");document.getElementById("cnt").textContent="Showing: "+filt.length.toLocaleString()+" of "+DATA.length.toLocaleString();document.getElementById("pInfo").textContent="Page "+pg+" of "+maxPg+" (Rows "+(filt.length?(s+1):0).toLocaleString()+"-"+e.toLocaleString()+")";document.getElementById("pFirst").disabled=(pg<=1);document.getElementById("pPrev").disabled=(pg<=1);document.getElementById("pNext").disabled=(pg>=maxPg);document.getElementById("pLast").disabled=(pg>=maxPg);}function onQ(){q=document.getElementById("q").value;rebuild();}function clearQ(){document.getElementById("q").value="";q="";rebuild();}function onPs(){ps=parseInt(document.getElementById("ps").value,10)||500;pg=1;render();}function go(n){pg=n;render();window.scrollTo(0,0);}render();</script></body></html>')
+    [void]$sb.AppendLine('<script>var CUR_HTML=' + $jsCurHtml + ';var HIST_FALLBACK=' + $histFallbackJson + ';(function(){var h=(window.DTT_REPORT_HISTORY&&window.DTT_REPORT_HISTORY.length)?window.DTT_REPORT_HISTORY:HIST_FALLBACK;if(!h||!h.length)return;var sel=document.getElementById("histSel"),wrap=document.getElementById("histWrap");if(!sel||!wrap)return;var found=false;for(var i=0;i<h.length;i++){var o=document.createElement("option");o.value=h[i].file;o.textContent=h[i].label;if(h[i].file===CUR_HTML){o.selected=true;found=true;}sel.appendChild(o);}if(!found&&CUR_HTML){var o2=document.createElement("option");o2.value=CUR_HTML;o2.textContent=CUR_HTML+" (Current)";o2.selected=true;sel.insertBefore(o2,sel.firstChild);}wrap.style.display="flex";})();var DATA=' + $jsDataPayload + ';var q="",pg=1,ps=500,filt=DATA,maxPg=1,sortCol=-1,sortAsc=true;function esc(s){return String(s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");}function parseNum(s){var m=String(s||"").match(/([\d.]+)\s*(TB|GB|MB|KB|B)/i);if(!m)return -1;var v=parseFloat(m[1]),u=m[2].toUpperCase();var mult={B:1,KB:1024,MB:1048576,GB:1073741824,TB:1099511627776}[u]||1;return v*mult;}function updatePills(){var c=document.getElementById("cCop").checked,s=document.getElementById("cSkp").checked,f=document.getElementById("cFail").checked;document.querySelectorAll(".pill").forEach(function(p){p.classList.remove("active")});if(c&&s&&f)document.getElementById("pillALL").classList.add("active");else if(c&&!s&&!f)document.getElementById("pillCOPIED").classList.add("active");else if(!c&&s&&!f)document.getElementById("pillSKIPPED").classList.add("active");else if(!c&&!s&&f)document.getElementById("pillFAILED").classList.add("active");}function quickMode(m){document.getElementById("cCop").checked=(m==="ALL"||m==="COPIED");document.getElementById("cSkp").checked=(m==="ALL"||m==="SKIPPED");document.getElementById("cFail").checked=(m==="ALL"||m==="FAILED");updatePills();rebuild();}function syncChecks(){updatePills();rebuild();}function sortBy(col){if(sortCol===col)sortAsc=!sortAsc;else{sortCol=col;sortAsc=true;}for(var i=0;i<6;i++){document.getElementById("a"+i).innerHTML=(i===sortCol)?(sortAsc?"&#9650;":"&#9660;"):"";}applySort();pg=1;render();}function applySort(){if(sortCol<0)return;var c=sortCol,d=sortAsc?1:-1;filt.sort(function(a,b){if(c===3||c===4){return (parseNum(a[c])-parseNum(b[c]))*d;}var sa=String(a[c]||"").toLowerCase(),sb=String(b[c]||"").toLowerCase();return sa<sb?-d:(sa>sb?d:0);});}function rebuild(){var c=document.getElementById("cCop").checked,s=document.getElementById("cSkp").checked,f=document.getElementById("cFail").checked,ql=q.toLowerCase();filt=[];for(var i=0;i<DATA.length;i++){var r=DATA[i],st=r[1];var ok=(st==="COPIED"&&c)||(st==="SKIPPED"&&s)||((st==="FAILED"||st==="WARNING")&&f);if(!ok)continue;if(ql&&(r[2].toLowerCase().indexOf(ql)<0&&r[5].toLowerCase().indexOf(ql)<0&&r[1].toLowerCase().indexOf(ql)<0&&r[0].toLowerCase().indexOf(ql)<0))continue;filt.push(r);}applySort();pg=1;render();}function render(){maxPg=Math.max(1,Math.ceil(filt.length/ps));if(pg>maxPg)pg=maxPg;if(pg<1)pg=1;var s=(pg-1)*ps,e=Math.min(filt.length,s+ps),h=[];for(var i=s;i<e;i++){var r=filt[i];h.push("<tr><td class=\"col-nw\">"+esc(r[0])+"</td><td class=\"col-nw s-"+esc(r[1])+"\">"+esc(r[1])+"</td><td class=\"col-path\">"+esc(r[2])+"</td><td class=\"col-nw\">"+esc(r[3])+"</td><td class=\"col-nw\">"+esc(r[4])+"</td><td class=\"col-path\">"+esc(r[5])+"</td></tr>");}document.getElementById("tb").innerHTML=h.join("");document.getElementById("cnt").textContent="Showing: "+filt.length.toLocaleString()+" of "+DATA.length.toLocaleString();document.getElementById("pInfo").textContent="Page "+pg+" of "+maxPg+" (Rows "+(filt.length?(s+1):0).toLocaleString()+"-"+e.toLocaleString()+")";document.getElementById("pFirst").disabled=(pg<=1);document.getElementById("pPrev").disabled=(pg<=1);document.getElementById("pNext").disabled=(pg>=maxPg);document.getElementById("pLast").disabled=(pg>=maxPg);}function onQ(){q=document.getElementById("q").value;rebuild();}function clearQ(){document.getElementById("q").value="";q="";rebuild();}function onPs(){ps=parseInt(document.getElementById("ps").value,10)||500;pg=1;render();}function go(n){pg=n;render();window.scrollTo(0,0);}render();</script></body></html>')
     try { [System.IO.File]::WriteAllText($HtmlPath, $sb.ToString(), (New-Object System.Text.UTF8Encoding $false)) } catch {}
 }
 
@@ -2988,9 +3272,36 @@ function Sync-TasksToUI {
     }
 }
 
+$Global:ProfileStoreCache = [ordered]@{}
+$Global:PendingCsvReqId = 0
+$Global:CsvLoadTimer = New-Object System.Windows.Forms.Timer
+$Global:CsvLoadTimer.Interval = 60
+$Global:CsvLoadTimer.Add_Tick({
+    if ($Global:PendingCsvReqId -le 0) { $Global:CsvLoadTimer.Stop(); return }
+    if ([DataTransferTool.TransferEventStore]::AsyncCompletedId -eq $Global:PendingCsvReqId) {
+        $Global:CsvLoadTimer.Stop()
+        $Global:PendingCsvReqId = 0
+        $resStore = [DataTransferTool.TransferEventStore]::AsyncResultStore
+        $resKey = [DataTransferTool.TransferEventStore]::AsyncResultCacheKey
+        $resPid = [DataTransferTool.TransferEventStore]::AsyncResultProfileId
+        if ($resStore -and -not [string]::IsNullOrEmpty($resKey)) {
+            if ($Global:ProfileStoreCache.Contains($resKey)) { $Global:ProfileStoreCache.Remove($resKey) }
+            while ($Global:ProfileStoreCache.Count -ge 10) { $Global:ProfileStoreCache.RemoveAt(0) }
+            $Global:ProfileStoreCache[$resKey] = $resStore
+        }
+        if ($resStore -and $resPid -eq $Global:SelectedProfileId -and -not $Global:ActiveJobs.ContainsKey($resPid)) {
+            $Global:ActiveStoreRef = $resStore
+            Refresh-DetailsGrid $false
+            Update-ActionButtonStates
+        }
+    }
+})
+
 function Select-ProfileInBottomPane([string]$profileId) {
     $Global:SelectedProfileId = $profileId
     $Global:CurrentTaskId = $profileId
+    $Global:PendingCsvReqId = 0
+    $Global:CsvLoadTimer.Stop()
     $p = Get-ProfileById $profileId
     if (-not $p) {
         $RtbLog.Clear()
@@ -3014,33 +3325,46 @@ function Select-ProfileInBottomPane([string]$profileId) {
             $pmSel = Get-JobProgressMetrics $job
             $pct = $pmSel.Percent
             $PrgTotal.Style = "Continuous"; $PrgTotal.Value = $pct
-            # progress already updated
             $LblProgress.Text = if ($job.IsPaused) { "Paused ($($p.Name)): $pct%" } else { "Progress ($($p.Name)): $pct%$($pmSel.EtaText)" }
             $LblFolderCount.Text = $pmSel.ItemLabel
-            # metrics applied above
-            # progress already updated
-            # label already updated
-            # count already updated
         } else {
             $PrgTotal.Style = if ($job.IsPaused) { "Continuous" } else { "Marquee" }
             $LblProgress.Text = if ($job.IsPaused) { "Paused ($($p.Name))" } else { "Running ($($p.Name))..." }
             $LblFolderCount.Text = "Item(s) Processed: $done"
         }
     } else {
-        $Global:ActiveStoreRef = $Global:EventStore
         $Global:ActiveCsvLogPath = if ($p.PSObject.Properties['CsvLogPath']) { $p.CsvLogPath } else { "" }
         $Global:ActiveHtmlLogPath = if ($p.PSObject.Properties['HtmlLogPath']) { $p.HtmlLogPath } else { "" }
         $RtbLog.Clear()
         $RtbLog.Text = if ($p.LogData) { Get-LogTailPreview -rawLog $p.LogData -maxLines 200 -logFilePath $p.LogFilePath } else { "No execution logs yet for profile '$($p.Name)'." }
-        $Global:EventStore.Reset()
-        if ($Global:ActiveCsvLogPath -and (Test-Path -LiteralPath $Global:ActiveCsvLogPath)) {
-            [void]$Global:EventStore.LoadFromCsv($Global:ActiveCsvLogPath, 2500)
-        }
-        Refresh-DetailsGrid $false
         $PrgTotal.Style = "Continuous"
         $PrgTotal.Value = if ($p.Status -eq "Completed") { 100 } else { 0 }
         $LblProgress.Text = "Status ($($p.Name)): $($p.Status)"
         $LblFolderCount.Text = if ($p.TotalSourceItems -gt 0) { "Source Items: $($p.TotalSourceItems) | Copied: $($p.CumulativeCopied)" } else { "Item(s): 0 out of 0" }
+
+        $loadedFromCache = $false
+        if ($Global:ActiveCsvLogPath -and [System.IO.File]::Exists($Global:ActiveCsvLogPath)) {
+            $fiCsv = New-Object System.IO.FileInfo($Global:ActiveCsvLogPath)
+            $cKey = "$($Global:ActiveCsvLogPath)|$($fiCsv.LastWriteTimeUtc.Ticks)|$($fiCsv.Length)"
+            if ($Global:ProfileStoreCache.Contains($cKey)) {
+                $Global:ActiveStoreRef = $Global:ProfileStoreCache[$cKey]
+                Refresh-DetailsGrid $false
+                $loadedFromCache = $true
+            } else {
+                $Global:ActiveStoreRef = $Global:EventStore
+                $Global:EventStore.Reset()
+                Refresh-DetailsGrid $false
+                $LblEventStats.Text = "Loading log details in background..."
+                $Global:PendingCsvReqId = [DataTransferTool.TransferEventStore]::StartAsyncCsvLoad($Global:ActiveCsvLogPath, 2500, $profileId, $cKey)
+                $Global:CsvLoadTimer.Start()
+                $loadedFromCache = $true
+            }
+        }
+        if (-not $loadedFromCache) {
+            $Global:ActiveStoreRef = $Global:EventStore
+            $Global:EventStore.Reset()
+            Refresh-DetailsGrid $false
+        }
     }
     Update-ActionButtonStates
 }
@@ -3355,7 +3679,7 @@ function Open-ProfileArtifact([string]$kind) {
                 $liveCopied = [long]$p.CumulativeCopied + $job.Copied
                 $liveBytes = [long]$p.CumulativeBytes + $job.EventStore.TotalBytesCopied
                 $liveTotItems = [math]::Max($job.TotalItems, ($liveCopied + $job.Skipped + $job.Failed))
-                Write-HtmlAuditReport -HtmlPath $job.HtmlLogPath -CsvPath $job.CsvLogPath -TxtPath $job.LogPath -TaskName $p.Name -Status $liveStatus -EngineName $job.Plan.EngineLabel -SourceDesc (Format-ProfileEndpoint $p $true) -DestDesc (Format-ProfileEndpoint $p $false) -DurationStr $liveDur -AvgSpeed $job.LastSpeed -ExitCode 0 -ResumeCount $job.ResumeCount -TotalSourceItems $liveTotItems -CopiedCount $liveCopied -SkippedCount $job.Skipped -FailedCount $job.Failed -TotalBytesCopied $liveBytes -Store $job.EventStore
+                Write-HtmlAuditReport -HtmlPath $job.HtmlLogPath -CsvPath $job.CsvLogPath -TxtPath $job.LogPath -TaskName $p.Name -Status $liveStatus -EngineName $job.Plan.EngineLabel -SourceDesc (Format-ProfileEndpoint $p $true) -DestDesc (Format-ProfileEndpoint $p $false) -DurationStr $liveDur -AvgSpeed $job.LastSpeed -ExitCode 0 -ResumeCount $job.ResumeCount -TotalSourceItems $liveTotItems -CopiedCount $liveCopied -SkippedCount $job.Skipped -FailedCount $job.Failed -TotalBytesCopied $liveBytes -Store $job.EventStore -RunType $(if ($job.PSObject.Properties['RunType']) { $job.RunType } else { "Full Run" })
             } catch {}
             if ([System.IO.File]::Exists($job.HtmlLogPath)) { Start-Process $job.HtmlLogPath | Out-Null; return }
         }
@@ -4989,52 +5313,50 @@ function Start-ProfileJob([string]$profileId, [bool]$retryFailedOnly = $false, [
 
     $isResumeRun = ($p.Status -in @("Active", "Error", "Aborted", "Auth Expired", "Resuming", "Paused"))
     $retryTempFile = ""
+    [int]$skippedRetryDirs = 0
+    [int]$retriedFileCount = 0
     if ($retryFailedOnly) {
         $retryTempFile = [System.IO.Path]::GetFullPath((Join-Path $env:TEMP "retry_failed_$([guid]::NewGuid().ToString('N')).txt"))
+        $localSrcRoot = if ($p.SrcType -eq "Local" -and -not [string]::IsNullOrWhiteSpace($p.SrcPath)) { $p.SrcPath } else { "" }
         $copiedRetry = $false
         if ($p.FailedListPath -and [System.IO.File]::Exists($p.FailedListPath) -and ((New-Object System.IO.FileInfo($p.FailedListPath)).Length -gt 0)) {
-            try { [System.IO.File]::Copy($p.FailedListPath, $retryTempFile, $true); $copiedRetry = $true } catch {}
+            try {
+                [int]$sd1 = 0
+                $retriedFileCount = [DataTransferTool.TransferEventStore]::FilterFailedListFile($p.FailedListPath, $retryTempFile, $localSrcRoot, [ref]$sd1)
+                $skippedRetryDirs += $sd1
+                if ($retriedFileCount -gt 0) { $copiedRetry = $true }
+            } catch {}
         }
         if (-not $copiedRetry -and $p.CsvLogPath -and [System.IO.File]::Exists($p.CsvLogPath)) {
             try {
-                $failSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-                $failList = New-Object System.Collections.ArrayList
-                $fs = New-Object System.IO.FileStream($p.CsvLogPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
-                $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8)
-                try {
-                    [void]$sr.ReadLine()
-                    while ($null -ne ($line = $sr.ReadLine())) {
-                        if ([string]::IsNullOrWhiteSpace($line)) { continue }
-                        $cols = [DataTransferTool.TransferEventStore]::ParseCsvLine($line)
-                        if ($cols.Length -ge 3 -and $cols[1] -eq "FAILED") {
-                            $fRel = $cols[2].Trim()
-                            if ([string]::IsNullOrWhiteSpace($fRel) -or $fRel -match '^\([^)]+\)$' -or $fRel -match '^(?:GCS bucket|Google drive root|Local file system)\b') { continue }
-                            $fRel = ($fRel -replace '\\', '/').TrimStart('/')
-                            if ($failSet.Add($fRel)) { [void]$failList.Add($fRel) }
-                        }
-                    }
-                } finally { $sr.Close(); $fs.Close() }
-                if ($failList.Count -gt 0) {
-                    [System.IO.File]::WriteAllLines($retryTempFile, $failList.ToArray(), (New-Object System.Text.UTF8Encoding $false))
-                    $copiedRetry = $true
-                }
+                [int]$sd2 = 0
+                $retriedFileCount = [DataTransferTool.TransferEventStore]::ExportFailedPathsFromCsv($p.CsvLogPath, $retryTempFile, $localSrcRoot, [ref]$sd2)
+                if ($sd2 -gt $skippedRetryDirs) { $skippedRetryDirs = $sd2 }
+                if ($retriedFileCount -gt 0) { $copiedRetry = $true }
             } catch {}
         }
         if (-not $copiedRetry) {
             $retryTempFile = ""
-            if (-not $isHeadless) { [System.Windows.Forms.MessageBox]::Show("No retryable failed file paths were found for profile '$($p.Name)'.", "No Failed Files", "OK", "Information") | Out-Null }
+            $noRetryMsg = if ($skippedRetryDirs -gt 0) {
+                "All $skippedRetryDirs recorded failure(s) for '$($p.Name)' were inaccessible directories (which Rclone --files-from-raw cannot retry as files). Please check folder permissions and use Resume / Run instead."
+            } else {
+                "No retryable failed file paths were found for profile '$($p.Name)'."
+            }
+            if (-not $isHeadless) { [System.Windows.Forms.MessageBox]::Show($noRetryMsg, "No Failed Files", "OK", "Information") | Out-Null }
             return $null
         }
     }
 
-    $startTimeSafe = Get-Date -Format "yyyyMMdd_HHmm"
+    $startTimeSafe = Get-Date -Format "yyyyMMdd_HHmmss"
     $cleanName = $p.Name -replace '[\\/:*?"<>|]', '_'
+    $runTag = if ($retryFailedOnly) { "retry" } elseif ($isResumeRun) { "resume" } else { "run" }
+    $runTypeLabel = if ($retryFailedOnly) { "Retry Failed" } elseif ($isResumeRun) { "Resume" } else { "Full Run" }
     $logDir = "C:\data_transfer_log\"
     if (-not (Test-Path -LiteralPath $logDir)) { try { New-Item -ItemType Directory -Path $logDir -Force | Out-Null } catch {} }
 
-    $logPath = if ($isResumeRun -and $p.LogFilePath) { $p.LogFilePath } else { Join-Path $logDir "${cleanName}_${startTimeSafe}.txt" }
-    $csvLogPath = if ($isResumeRun -and $p.CsvLogPath) { $p.CsvLogPath } else { Join-Path $logDir "${cleanName}_${startTimeSafe}_events.csv" }
-    $htmlLogPath = if ($isResumeRun -and $p.HtmlLogPath) { $p.HtmlLogPath } else { Join-Path $logDir "${cleanName}_${startTimeSafe}.html" }
+    $logPath = Join-Path $logDir "${cleanName}_${startTimeSafe}_${runTag}.txt"
+    $csvLogPath = Join-Path $logDir "${cleanName}_${startTimeSafe}_${runTag}_events.csv"
+    $htmlLogPath = Join-Path $logDir "${cleanName}_${startTimeSafe}_${runTag}.html"
     $failedListPath = Join-Path $Global:AppDir "failed_$($p.Id).txt"
     $runLogFile = [System.IO.Path]::GetFullPath((Join-Path $env:TEMP "transfer_run_$([guid]::NewGuid().ToString('N')).log"))
     try { [System.IO.File]::WriteAllText($runLogFile, "", (New-Object System.Text.UTF8Encoding $false)) } catch {}
@@ -5061,6 +5383,11 @@ function Start-ProfileJob([string]$profileId, [bool]$retryFailedOnly = $false, [
 
     $store = New-Object DataTransferTool.TransferEventStore(2500, 10000)
     $store.OpenStreams($csvLogPath, $logPath, $failedListPath, ($isResumeRun -and (-not $retryFailedOnly)))
+    if ($retryFailedOnly -and $skippedRetryDirs -gt 0) {
+        $dirSkipMsg = "Skipped $skippedRetryDirs inaccessible/directory path(s) that --files-from-raw cannot retry as files; retrying $retriedFileCount failed file(s)."
+        $store.AddEvent((Get-Date -Format "HH:mm:ss"), "WARNING", "(Retry Filter)", 0, "", $dirSkipMsg, $null)
+        $store.WriteRawLine("[WARN] $dirSkipMsg")
+    }
 
     $resumeCount = if ($isResumeRun) { [int]$p.ResumeCount + 1 } else { 0 }
     if (-not $isResumeRun -or [string]::IsNullOrWhiteSpace($p.StartDate)) { $p.StartDate = (Get-Date -Format "MM/dd/yyyy HH:mm") }
@@ -5119,6 +5446,7 @@ function Start-ProfileJob([string]$profileId, [bool]$retryFailedOnly = $false, [
         LogPath = $logPath
         CsvLogPath = $csvLogPath
         HtmlLogPath = $htmlLogPath
+        RunType = $runTypeLabel
         FailedListPath = $failedListPath
         RetryTempFile = $retryTempFile
         ResumeCount = $resumeCount
@@ -5249,7 +5577,7 @@ function Complete-ProfileJob($job) {
         $chkSkp = [math]::Max([long]0, ([long]$job.StatsChecks - [long]$job.Copied - [long]$job.Failed))
         if ($chkSkp -gt $effSkipped) { $effSkipped = $chkSkp }
     }
-    Write-HtmlAuditReport -HtmlPath $job.HtmlLogPath -CsvPath $job.CsvLogPath -TxtPath $job.LogPath -TaskName $p.Name -Status $finalStatus -EngineName $job.Plan.EngineLabel -SourceDesc (Format-ProfileEndpoint $p $true) -DestDesc (Format-ProfileEndpoint $p $false) -DurationStr $durStr -AvgSpeed $job.LastSpeed -ExitCode $exitCode -ResumeCount $job.ResumeCount -TotalSourceItems ([math]::Max($job.TotalItems, ($cumCopied + $effSkipped + $job.Failed))) -CopiedCount $cumCopied -SkippedCount $effSkipped -FailedCount $job.Failed -TotalBytesCopied $cumBytes -Store $job.EventStore
+    Write-HtmlAuditReport -HtmlPath $job.HtmlLogPath -CsvPath $job.CsvLogPath -TxtPath $job.LogPath -TaskName $p.Name -Status $finalStatus -EngineName $job.Plan.EngineLabel -SourceDesc (Format-ProfileEndpoint $p $true) -DestDesc (Format-ProfileEndpoint $p $false) -DurationStr $durStr -AvgSpeed $job.LastSpeed -ExitCode $exitCode -ResumeCount $job.ResumeCount -TotalSourceItems ([math]::Max($job.TotalItems, ($cumCopied + $effSkipped + $job.Failed))) -CopiedCount $cumCopied -SkippedCount $effSkipped -FailedCount $job.Failed -TotalBytesCopied $cumBytes -Store $job.EventStore -RunType $(if ($job.PSObject.Properties['RunType']) { $job.RunType } else { "Full Run" })
 
     $p.Status = $finalStatus
     $p.LastEngineUsed = if ($job.Plan -and $job.Plan.UseGCloud) { "gcloud" } else { "Rclone" }
