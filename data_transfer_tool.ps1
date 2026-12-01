@@ -99,7 +99,8 @@ namespace DataTransferTool {
             if (!string.IsNullOrEmpty(failedListPath)) {
                 string dir = Path.GetDirectoryName(failedListPath);
                 if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
-                _failedPathWriter = new StreamWriter(failedListPath, false, utf8NoBom, 16384);
+                var failFs = new FileStream(failedListPath, append ? FileMode.Append : FileMode.Create, FileAccess.Write, FileShare.ReadWrite);
+                _failedPathWriter = new StreamWriter(failFs, utf8NoBom, 16384);
             }
         }
 
@@ -917,7 +918,7 @@ function Save-Tasks { $Global:Tasks | ConvertTo-Json -Depth 10 | Out-File -Liter
 
 # --- 2. GUI INITIALIZATION (PROFILE MANAGER DESKTOP ARCHITECTURE v2.0.0) ---
 $Form = New-Object System.Windows.Forms.Form
-$Global:AppVersion = "2.1.4"
+$Global:AppVersion = "2.1.5"
 $Form.Text = "Data Transfer Tool v$($Global:AppVersion)"
 $ScreenArea = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
 $AppWidth = 1280; $AppHeight = if ($ScreenArea.Height -lt 850) { [math]::Max(720, $ScreenArea.Height - 50) } else { 840 }
@@ -1692,7 +1693,12 @@ function Refresh-DetailsGrid([bool]$scrollToBottom = $false) {
         try { $DgvDetails.FirstDisplayedScrollingRowIndex = $Global:FilteredEvents.Count - 1 } catch {}
     }
     $bytesStr = [DataTransferTool.TransferEventStore]::FormatBytes($store.TotalBytesCopied)
-    $LblEventStats.Text = "Showing: $($Global:FilteredEvents.Count) (of $($store.TotalEvents)) | Copied: $($store.CopiedCount) ($bytesStr) | Skipped: $($store.SkippedCount) | Failed: $($store.FailedCount)"
+    $skippedDisp = [long]$store.SkippedCount
+    if ($activeJob -and $activeJob.PSObject.Properties['StatsChecks'] -and [long]$activeJob.StatsChecks -gt 0) {
+        $chkUnchanged = [math]::Max([long]0, ([long]$activeJob.StatsChecks - [long]$activeJob.Copied - [long]$activeJob.Failed))
+        if ($chkUnchanged -gt $skippedDisp) { $skippedDisp = $chkUnchanged }
+    }
+    $LblEventStats.Text = "Showing: $($Global:FilteredEvents.Count) (of $($store.TotalEvents)) | Copied: $($store.CopiedCount) ($bytesStr) | Skipped/Unchanged: $skippedDisp | Failed: $($store.FailedCount)"
     $store.Dirty = $false
 }
 
@@ -2873,7 +2879,9 @@ function Update-ActionButtonStates {
     $TbPause.Text = if ($isPaused) { "Resume" } else { "Pause" }
     $TbStop.Enabled = $BtnStop.Enabled
     $TbDelete.Enabled = $hasSel -and ($null -eq $job)
-    $hasFailed = ($hasSel -and $null -eq $job -and $p.PSObject.Properties['FailedListPath'] -and $p.FailedListPath -and (Test-Path -LiteralPath $p.FailedListPath) -and ((Get-Item -LiteralPath $p.FailedListPath).Length -gt 0))
+    $hasFailedFile = ($hasSel -and $p.PSObject.Properties['FailedListPath'] -and $p.FailedListPath -and [System.IO.File]::Exists($p.FailedListPath) -and ((New-Object System.IO.FileInfo($p.FailedListPath)).Length -gt 0))
+    $hasFailedCsv = ($hasSel -and (($p.PSObject.Properties['FailedCount'] -and [int]$p.FailedCount -gt 0) -or ($Global:ActiveStoreRef -and $Global:ActiveStoreRef.FailedCount -gt 0 -and $p.PSObject.Properties['CsvLogPath'] -and $p.CsvLogPath -and [System.IO.File]::Exists($p.CsvLogPath))))
+    $hasFailed = ($hasSel -and $null -eq $job -and ($hasFailedFile -or $hasFailedCsv))
     $TbRetryFailed.Enabled = $hasFailed
     $MiRetryFailed.Enabled = $hasFailed
     $CtxRetryFailed.Enabled = $hasFailed
@@ -4981,9 +4989,42 @@ function Start-ProfileJob([string]$profileId, [bool]$retryFailedOnly = $false, [
 
     $isResumeRun = ($p.Status -in @("Active", "Error", "Aborted", "Auth Expired", "Resuming", "Paused"))
     $retryTempFile = ""
-    if ($retryFailedOnly -and $p.FailedListPath -and (Test-Path -LiteralPath $p.FailedListPath)) {
-        $retryTempFile = Join-Path $env:TEMP "retry_failed_$([guid]::NewGuid().ToString('N')).txt"
-        try { Copy-Item -LiteralPath $p.FailedListPath -Destination $retryTempFile -Force } catch { $retryTempFile = "" }
+    if ($retryFailedOnly) {
+        $retryTempFile = [System.IO.Path]::GetFullPath((Join-Path $env:TEMP "retry_failed_$([guid]::NewGuid().ToString('N')).txt"))
+        $copiedRetry = $false
+        if ($p.FailedListPath -and [System.IO.File]::Exists($p.FailedListPath) -and ((New-Object System.IO.FileInfo($p.FailedListPath)).Length -gt 0)) {
+            try { [System.IO.File]::Copy($p.FailedListPath, $retryTempFile, $true); $copiedRetry = $true } catch {}
+        }
+        if (-not $copiedRetry -and $p.CsvLogPath -and [System.IO.File]::Exists($p.CsvLogPath)) {
+            try {
+                $failSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+                $failList = New-Object System.Collections.ArrayList
+                $fs = New-Object System.IO.FileStream($p.CsvLogPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+                $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8)
+                try {
+                    [void]$sr.ReadLine()
+                    while ($null -ne ($line = $sr.ReadLine())) {
+                        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+                        $cols = [DataTransferTool.TransferEventStore]::ParseCsvLine($line)
+                        if ($cols.Length -ge 3 -and $cols[1] -eq "FAILED") {
+                            $fRel = $cols[2].Trim()
+                            if ([string]::IsNullOrWhiteSpace($fRel) -or $fRel -match '^\([^)]+\)$' -or $fRel -match '^(?:GCS bucket|Google drive root|Local file system)\b') { continue }
+                            $fRel = ($fRel -replace '\\', '/').TrimStart('/')
+                            if ($failSet.Add($fRel)) { [void]$failList.Add($fRel) }
+                        }
+                    }
+                } finally { $sr.Close(); $fs.Close() }
+                if ($failList.Count -gt 0) {
+                    [System.IO.File]::WriteAllLines($retryTempFile, $failList.ToArray(), (New-Object System.Text.UTF8Encoding $false))
+                    $copiedRetry = $true
+                }
+            } catch {}
+        }
+        if (-not $copiedRetry) {
+            $retryTempFile = ""
+            if (-not $isHeadless) { [System.Windows.Forms.MessageBox]::Show("No retryable failed file paths were found for profile '$($p.Name)'.", "No Failed Files", "OK", "Information") | Out-Null }
+            return $null
+        }
     }
 
     $startTimeSafe = Get-Date -Format "yyyyMMdd_HHmm"
@@ -5019,7 +5060,7 @@ function Start-ProfileJob([string]$profileId, [bool]$retryFailedOnly = $false, [
     if (-not $isResumeRun) { Clear-GcsStaleTrackers }
 
     $store = New-Object DataTransferTool.TransferEventStore(2500, 10000)
-    $store.OpenStreams($csvLogPath, $logPath, $failedListPath, $isResumeRun)
+    $store.OpenStreams($csvLogPath, $logPath, $failedListPath, ($isResumeRun -and (-not $retryFailedOnly)))
 
     $resumeCount = if ($isResumeRun) { [int]$p.ResumeCount + 1 } else { 0 }
     if (-not $isResumeRun -or [string]::IsNullOrWhiteSpace($p.StartDate)) { $p.StartDate = (Get-Date -Format "MM/dd/yyyy HH:mm") }
@@ -5203,7 +5244,12 @@ function Complete-ProfileJob($job) {
     foreach ($sl in $summaryLines) { Append-JobRawLine $job $sl }
     try { [System.IO.File]::AppendAllText($job.LogPath, ("`r`n" + ($summaryLines -join "`r`n") + "`r`n"), (New-Object System.Text.UTF8Encoding $false)) } catch {}
 
-    Write-HtmlAuditReport -HtmlPath $job.HtmlLogPath -CsvPath $job.CsvLogPath -TxtPath $job.LogPath -TaskName $p.Name -Status $finalStatus -EngineName $job.Plan.EngineLabel -SourceDesc (Format-ProfileEndpoint $p $true) -DestDesc (Format-ProfileEndpoint $p $false) -DurationStr $durStr -AvgSpeed $job.LastSpeed -ExitCode $exitCode -ResumeCount $job.ResumeCount -TotalSourceItems ([math]::Max($job.TotalItems, ($cumCopied + $job.Skipped + $job.Failed))) -CopiedCount $cumCopied -SkippedCount $job.Skipped -FailedCount $job.Failed -TotalBytesCopied $cumBytes -Store $job.EventStore
+    $effSkipped = [long]$job.Skipped
+    if ($job.PSObject.Properties['StatsChecks'] -and [long]$job.StatsChecks -gt 0) {
+        $chkSkp = [math]::Max([long]0, ([long]$job.StatsChecks - [long]$job.Copied - [long]$job.Failed))
+        if ($chkSkp -gt $effSkipped) { $effSkipped = $chkSkp }
+    }
+    Write-HtmlAuditReport -HtmlPath $job.HtmlLogPath -CsvPath $job.CsvLogPath -TxtPath $job.LogPath -TaskName $p.Name -Status $finalStatus -EngineName $job.Plan.EngineLabel -SourceDesc (Format-ProfileEndpoint $p $true) -DestDesc (Format-ProfileEndpoint $p $false) -DurationStr $durStr -AvgSpeed $job.LastSpeed -ExitCode $exitCode -ResumeCount $job.ResumeCount -TotalSourceItems ([math]::Max($job.TotalItems, ($cumCopied + $effSkipped + $job.Failed))) -CopiedCount $cumCopied -SkippedCount $effSkipped -FailedCount $job.Failed -TotalBytesCopied $cumBytes -Store $job.EventStore
 
     $p.Status = $finalStatus
     $p.LastEngineUsed = if ($job.Plan -and $job.Plan.UseGCloud) { "gcloud" } else { "Rclone" }

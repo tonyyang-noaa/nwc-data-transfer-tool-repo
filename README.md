@@ -490,6 +490,6 @@ If using the compiled binary distribution:
 ## 9. License & Maintenance
 
 * **Repository**: `nwc-data-transfer-tool-repo`
-* **Version**: `v2.1.4`
+* **Version**: `v2.1.5`
 * **Disclaimer**: NOAA Scientific Product Disclaimer applies. Refer to top notice.
 

@@ -8,7 +8,7 @@
 
 ## Guide Version & Compatibility
 * **Target PowerShell Script**: `data_transfer_tool.ps1`
-* **Application Version**: `v2.1.4`
+* **Application Version**: `v2.1.5`
 * **Last Updated**: November 2026
 
 > **Note on Maintenance**: This document is synchronized directly with `data_transfer_tool.ps1`. Whenever new features, settings, or authentication options are introduced in script version updates, this User Guide is updated accordingly.
@@ -36,29 +36,14 @@
 
 The **Data Transfer Tool** is a PowerShell Windows Forms application designed for high-performance, observable, and multi-threaded data transfers across **Local Storage**, **Google Cloud Storage (GCS)**, and **Google Drive** (Personal My Drive & Enterprise Shared Drives).
 
-```
-+---------------------------------------------------------------------------------------------------------+
-| Data Transfer Tool v2.1.4                                                                    [_][square][X] |
-+---------------------------------------------------------------------------------------------------------+
-| Menu: Profiles | Tasks | View | Settings | Help                                                         |
-| Toolbar: New | Modify | Run | Simulated Run | + Queue | Pause | Stop | Retry Failed | HTML | CSV | Theme|
-+---------------------------------------------------------------------------------------------------------+
-| [ Filter & Queue Bar: Group Filter | Search | + Queue | Up | Down | Run Next | Dequeue | RUN / PREVIEW ]|
-| [ Top Pane: Profiles & Transfer Queue Grid                                                             ]|
-|   Columns: Profile Name | Group | Sync Mode | Status / Queue | Progress / Speed | Last Run | Schedule  |
-+---------------------------------------------------------------------------------------------------------+
-| [ Bottom Pane: Open HTML Report | Open CSV | Open TXT | Overall Progress Bar                           ]|
-|   Tab 1: Live Details (VirtualMode Grid + Copied/Skipped/Failed Filter + Search)                       |
-|   Tab 2: Raw Console  (Rolling 150-line CLI stream)                                                    |
-+---------------------------------------------------------------------------------------------------------+
-| Status Bar: Active: X | Paused: Y | Queued: Z | Profiles: N                                             |
-+---------------------------------------------------------------------------------------------------------+
-```
+![Data Transfer Tool Main Window (v2.1.4)](docs/images/main-window.png)
 
 ### Main Screen Components:
 * **Menu Bar & Action Toolbar (Top)**: Create or modify profiles, launch transfers, run a **Simulated Run (Differences Preview)**, manage the live queue, pause/resume, stop, retry failed files, open HTML/CSV/TXT reports, toggle Dark/Light mode, or open Global Settings.
-* **Profiles & Transfer Queue Grid (Upper Pane)**: Displays all saved profiles (automatically migrating legacy `tasks_v1.json` records on startup) with group filtering, search, live status/speed updates, queue reordering (**Up**, **Down**, **Run Next**, **Dequeue**), and a right-click context menu.
+* **Profiles & Transfer Queue Grid (Upper Pane)**: Displays all saved profiles (automatically migrating legacy `tasks_v1.json` records on startup) with group filtering, search, live status/speed updates, queue reordering (**Up**, **Down**, **Run Next**, **Dequeue**), and a right-click context menu (including **Assign to Group >**).
 * **Tabbed Profile Editor Modal (`New` / `Modify`)**: Opens a 5-category window (**1. General**, **2. Source & Destination**, **3. Sync & Safety Rules**, **4. Exclusion Filters**, **5. Schedule**) that can be opened and saved **while another profile is actively transferring**.
+
+![Profile Editor Modal (5-Category View)](docs/images/profile-editor.png)
   * **4 Sync Modes**: **Backup (Additive Copy)**, **Mirror (Exact Clone)**, **Move (Delete Source)**, and **2-Way Sync (Bidirectional via `rclone bisync`)** with conflict resolution and `--max-delete` safety caps.
   * **Windows Task Scheduler Integration (`5. Schedule`)**: Register Hourly, Daily, Weekly, or At-Logon schedules executing headless `-RunProfile "<Name>"` runs.
 * **Live Details & Raw Console (Lower Pane)**: Dynamically displays the active/paused job or saved CSV/log history for whichever profile row is selected, using a fixed-memory ring buffer engineered for 500,000+ files.
@@ -195,7 +180,9 @@ All settings can be customized through the GUI dialogs or directly via `%APPDATA
 
 ### 3.1 Configuration Settings Modal
 
-Click **Settings** on the left control panel to open the **Configuration Settings** modal dialog (`Show-SettingsDialog`).
+Click **Settings** on the toolbar (or **Settings -> Global Settings...**) to open the **Configuration Settings** modal dialog (`Show-SettingsDialog`).
+
+![Configuration Settings Modal](docs/images/settings-modal.png)
 
 | Setting UI Element | `settings.json` Key | Default | Detailed Option Explanation |
 | :--- | :--- | :--- | :--- |
@@ -280,6 +267,13 @@ Click **Custom Filters** on the left control panel to open the **Exclusion Filte
 ---
 
 ## 6. Changelog
+
+### `v2.1.5` (2026-12-01)
+- **Fixed Grayed-Out `Retry Failed Files Only` After Resume**:
+  - Updated `TransferEventStore.OpenStreams` to preserve existing failed paths (`FileMode.Append` with `FileShare.ReadWrite`) on resumed runs instead of truncating `failed_<id>.txt` to 0 bytes.
+  - Updated `Update-ActionButtonStates` and `Start-ProfileJob` so **Retry Failed Files Only** stays enabled whenever failures exist in either `failed_<id>.txt` or `_events.csv`, automatically reconstructing the deduplicated `--files-from-raw` retry list from `_events.csv` if needed.
+- **Added Verified `Skipped/Unchanged` Count in Live Details & HTML Reports**:
+  - Live Details stats bar (`$LblEventStats`) and HTML Audit Report KPI cards now display Rclone's verified unchanged count (`Skipped/Unchanged` derived from `stats.checks`) at default `INFO` log level without flooding the UI or CSV with hundreds of thousands of skipped-file rows.
 
 ### `v2.1.4` (2026-11-30)
 - **Made `Disable HTTP/2 for Rclone (--disable-http2)` Enabled by Default**: Changed the default of `DisableHttp2` to `true` for new installs and existing configs missing the key (respecting explicit user uncheck once saved).
@@ -391,8 +385,9 @@ Click **Custom Filters** on the left control panel to open the **Exclusion Filte
 ## Guide Maintenance Policy
 
 This `USER_GUIDE.md` is maintained in sync with `data_transfer_tool.ps1`. Whenever a new version of the PowerShell script is released:
-1. The **Version & Compatibility** header at the top of this guide is updated to match the script version (e.g., `v2.0.1`), incrementing the patch/minor version after bug fixes.
+1. The **Version & Compatibility** header at the top of this guide is updated to match the script version (e.g., `v2.1.4`), incrementing the patch/minor version after bug fixes.
 2. A dated entry summarizing all bug fixes and enhancements is added under **Section 6. Changelog**.
-3. Any new configuration parameters, UI controls, CLI flags, or authentication mechanisms are added to the corresponding sections.
-4. Obsolete instructions or legacy workflows are revised or archived.
+3. **Real Sanitized Screenshots Only**: Visuals in `docs/images/` must always be real screenshots of the application rendered with **example profiles and example log data** (never real profile names, internal bucket names, credentials, or production report logs).
+4. Any new configuration parameters, UI controls, CLI flags, or authentication mechanisms are added to the corresponding sections.
+5. Obsolete instructions or legacy workflows are revised or archived.
 
