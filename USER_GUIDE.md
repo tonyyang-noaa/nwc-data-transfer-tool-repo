@@ -9,7 +9,7 @@
 ## Guide Version & Compatibility
 * **Target PowerShell Script**: `data_transfer_tool.ps1`
 * **Application Version**: `v2.1.5`
-* **Last Updated**: November 2026
+* **Last Updated**: December 2026
 
 > **Note on Maintenance**: This document is synchronized directly with `data_transfer_tool.ps1`. Whenever new features, settings, or authentication options are introduced in script version updates, this User Guide is updated accordingly.
 
@@ -385,7 +385,7 @@ Click **Custom Filters** on the left control panel to open the **Exclusion Filte
 ## Guide Maintenance Policy
 
 This `USER_GUIDE.md` is maintained in sync with `data_transfer_tool.ps1`. Whenever a new version of the PowerShell script is released:
-1. The **Version & Compatibility** header at the top of this guide is updated to match the script version (e.g., `v2.1.4`), incrementing the patch/minor version after bug fixes.
+1. The **Version & Compatibility** header in this guide and the version/executable references in **all markdown files** (`README.md`, `USER_GUIDE.md`, `architecture.md`, `admin-guide.md`, and `developer-guide.md`) are updated to match the latest build package version (e.g., `v2.1.5`), incrementing the patch/minor version after bug fixes.
 2. A dated entry summarizing all bug fixes and enhancements is added under **Section 6. Changelog**.
 3. **Real Sanitized Screenshots Only**: Visuals in `docs/images/` must always be real screenshots of the application rendered with **example profiles and example log data** (never real profile names, internal bucket names, credentials, or production report logs).
 4. Any new configuration parameters, UI controls, CLI flags, or authentication mechanisms are added to the corresponding sections.
