@@ -173,7 +173,8 @@ The application stores persistent state, configuration, and logs across several 
 | `%APPDATA%\DataTransferTool\settings.json` | Core application configuration (tool paths, theme, thread counts, custom filters, GCS auth mode, Service Account path, Google Drive Client credentials). |
 | `%APPDATA%\DataTransferTool\tasks_v1.json` | Persistent transfer task history and execution records. |
 | `%APPDATA%\DataTransferTool\rclone_persistent.conf` | Rclone configuration file defining `[GCSBridge]` and `[GWorkspaceAuth]` remotes. |
-| `C:\data_transfer_log\` | Directory containing timestamped audit summaries (`<TaskName>_<Timestamp>.txt`). |
+| `%APPDATA%\DataTransferTool\failed_<TaskID>.txt` | Machine-readable list of failed relative file paths powering instant **Retry Failed Files Only** (`--files-from-raw --no-traverse`). |
+| `C:\data_transfer_log\` | Directory containing interactive HTML audit reports (`<TaskName>_<Timestamp>.html`), full streamed CSV event logs (`<TaskName>_<Timestamp>_events.csv`), and raw text logs (`<TaskName>_<Timestamp>.txt`). |
 | `%TEMP%\run_transfer_<TaskID>.bat` | Batch script wrapper generated for active transfer execution. |
 | `%TEMP%\transfer_run_<GUID>.log` | Active run log mirror during live transfers. |
 | `%TEMP%\excludes_<GUID>.txt` | Temporary rclone exclusion filter list passed during execution. |
@@ -196,6 +197,9 @@ Settings are managed via the GUI **Settings** dialog (`Show-SettingsDialog`) and
 | `GcsAuthType` | `string` | `"UserOAuth"` | Active GCS authentication method: `"UserOAuth"` or `"ServiceAccount"`. |
 | `GcsServiceAccountKeyPath` | `string` | `""` | Absolute file path to the active Google Cloud Service Account `.json` key file. |
 | `ForceRcloneGcs` | `boolean` | `$false` | When `$true`, forces the Rclone engine for Local <-> GCS transfers, bypassing `gcloud storage` to eliminate token expiration/session timeouts on very long transfers. |
+| `AutoResumeOnQuotaOrNet` | `boolean` | `$false` | When `$true`, automatically waits a 120s cooldown on 403 quota or transient network failures, steps down `TransferThreads` on quota hits, and resumes unattended. |
+| `AutoResumeMaxAttempts` | `integer` | `3` | Maximum automatic cooldown resume attempts when `AutoResumeOnQuotaOrNet` is enabled (`1`, `2`, `3`, or `5`). |
+| `MinimizeToTray` | `boolean` | `$false` | When `$true`, minimizing the application hides it to the Windows System Tray with balloon alerts on transfer completion or errors. |
 
 ### 2.3 Environment Variables
 
@@ -359,23 +363,27 @@ Google Drive integration is managed through Rclone using the pre-configured remo
 
 ---
 
-## 5. GUI Features & Task Management
+## 5. Profile Manager GUI, Sync Modes, Queue & Headless CLI (`v2.0.0`)
 
-### 5.1 Dual-Pane Storage Browsers
-* **Side-by-Side Panels**: Independent Source and Destination browsers with breadcrumb path indicators.
-* **Directory Navigation**: Double-click any folder `[DIR]` to enter; double-click `.. [Go Up]` to navigate to the parent folder.
-* **Sorting**: Dropdowns allow sorting by Name (A-Z, Z-A) or Date (New, Old).
-* **New Folder Creation**: Create folders in Local directories, GCS buckets (via `.placeholder`), or Google Drive (via `rclone mkdir`).
+### 5.1 Profile Manager Window & Tabbed Profile Editor
+* **Profiles & Transfer Queue Grid**: Filter by **Group** or search text, inspect live status/speed/schedule columns, and right-click any profile for quick actions. Legacy `tasks_v1.json` records (including `Aborted` tasks) auto-migrate seamlessly on startup.
+* **5-Category Profile Editor (`New` / `Modify`)**: Non-blocking modal with **General**, **Source & Destination** (dual-pane storage browsers + granular inclusion checklist), **Sync & Safety Rules**, **Per-Profile Filters**, and **Windows Task Scheduler** (`schtasks.exe`) integration.
+* **4 Sync Modes**:
+  * **Backup (Additive Copy)**: `rclone copy` / `gcloud storage rsync` (never deletes destination files).
+  * **Mirror (Exact Clone)**: `rclone sync` / `gcloud storage rsync --delete-unmatched-destination-objects` with `--max-delete` safety guardrails.
+  * **Move**: `rclone move` (deletes source files after verified copy).
+  * **2-Way Sync (Bidirectional)**: `rclone bisync` with conflict resolution (`newer`, `larger`, `path1`, `path2`), `--max-delete` cap, and automatic initial `--resync` baseline tracking.
+* **Simulated Run (Differences Preview)**: Runs `--dry-run` and renders planned Copy, Delete, and Skip actions with total byte estimates before committing.
 
-### 5.2 Transfer History & Resume Workflow
-* **Sortable Columns**: Click any column header (**Name**, **Status**, **Started**, **Completed**) in the Transfer History table to sort ascending or descending.
-* **Read-Only Inspection**: Single-click any past task to view its parameters, endpoints, and previous execution log without modifying selections.
-* **Resume / Edit Mode**: Double-click any past task marked `Error`, `Aborted`, or `Active` to load all parameters, re-establish storage connections, restore the exact inclusion checklist, and click **START TRANSFER** to resume.
-* **Task Duplication**: Click **Duplicate** to clone the currently selected task with a `(Copy)` suffix for fast re-runs or variations.
-* **Open Log in Notepad**: Click **Open Log in Notepad** to immediately open the persistent audit log file (`C:\data_transfer_log\<TaskName>_<Timestamp>.txt`) or the active live run log.
+### 5.2 Non-Blocking Queue, Preemptible Pause & Smart Resume
+* **Preemptible Pause (`<5ms`)**: Pause any running profile cleanly via `NtSuspendProcess`, start or queue other profiles while paused, and resume the paused job instantaneously at the exact pause point.
+* **Live Queue Reordering**: Add profiles to the queue and reorder (**Up**, **Down**, **Run Next**, **Dequeue**) on demand while transfers run.
+* **Retry Failed Files Only**: Retries only previously failed paths recorded in `%APPDATA%\DataTransferTool\failed_<TaskId>.txt` via `rclone --files-from-raw --no-traverse`.
+* **Headless CLI & Scheduling**: Run any saved profile unattended from Windows Task Scheduler or CLI via `data_transfer_tool.ps1 -RunProfile "<ProfileName>"`.
 
-### 5.3 Theme Management
-* **Light / Dark Mode**: Toggle between clean Light theme (default) and high-contrast Dark theme (RGB 30,30,30) via the **Dark Mode** button in the left panel. Preferences are automatically saved in `settings.json`.
+### 5.3 High-Scale Logging & Theme Management
+* **500k+ File Streaming Architecture**: Disk-backed `StreamWriter` + 5,000-row ring buffer + 10,000-row failures buffer powering the `VirtualMode` **Live Details** grid (`~1–5 MB` RAM), interactive `.html` audit reports, unlimited `_events.csv` logs, and `.txt` logs.
+* **Light / Dark Mode & System Tray**: Full Light/Dark theme support across the Profile Manager, Profile Editor, and Differences Preview windows, plus optional System Tray minimization with completion balloon alerts.
 
 ---
 
@@ -411,7 +419,7 @@ powershell.exe -ExecutionPolicy Bypass -File .\data_transfer_tool.ps1
 #### Option B: Running the Packaged Executable
 If using the compiled binary distribution:
 ```cmd
-.\DataTransferTool_v1.1.52.exe
+.\DataTransferTool_v1.1.56.exe
 ```
 
 ---
@@ -482,6 +490,6 @@ If using the compiled binary distribution:
 ## 9. License & Maintenance
 
 * **Repository**: `nwc-data-transfer-tool-repo`
-* **Version**: `v1.1.52`
+* **Version**: `v2.1.4`
 * **Disclaimer**: NOAA Scientific Product Disclaimer applies. Refer to top notice.
 

@@ -8,7 +8,7 @@
 
 ## Guide Version & Compatibility
 * **Target PowerShell Script**: `data_transfer_tool.ps1`
-* **Application Version**: `v1.1.52`
+* **Application Version**: `v2.1.4`
 * **Last Updated**: November 2026
 
 > **Note on Maintenance**: This document is synchronized directly with `data_transfer_tool.ps1`. Whenever new features, settings, or authentication options are introduced in script version updates, this User Guide is updated accordingly.
@@ -28,6 +28,7 @@
    - [Theme & Credentials Controls](#33-theme--credentials-controls)
 4. [Task History, Resuming, & Audit Logs](#4-task-history-resuming--audit-logs)
 5. [Troubleshooting & FAQ](#5-troubleshooting--faq)
+6. [Changelog](#6-changelog)
 
 ---
 
@@ -37,28 +38,31 @@ The **Data Transfer Tool** is a PowerShell Windows Forms application designed fo
 
 ```
 +---------------------------------------------------------------------------------------------------------+
-| Data Transfer Tool v1.1.52                                                                    [_][square][X] |
+| Data Transfer Tool v2.1.4                                                                    [_][square][X] |
 +---------------------------------------------------------------------------------------------------------+
-| [ Left Panel ]            | [ Source Storage Panel ]            | [ Target Storage Panel ]              |
-| - Dark Mode Toggle        | - Provider: LOCAL / GCS / GDRIVE    | - Provider: LOCAL / GCS / GDRIVE      |
-| - Sign Out Button         | - Project / Bucket / Drive Picker   | - Project / Bucket / Drive Picker     |
-| - Open Log in Notepad     | - Path Browser & Breadcrumb         | - Path Browser & Folder Creation      |
-| - Settings Button         | - Granular Inclusion Checklist      |                                       |
-| - Custom Filters Button   |   (Check All / Uncheck All)         | - Task Name Input                     |
-|                           |                                     | - Threads Selector (1-6)              |
-| [ Task History ListView ] |                                     | - START TRANSFER / STOP TRANSFER      |
-|   (Sortable by Headers)   |                                     |                                       |
+| Menu: Profiles | Tasks | View | Settings | Help                                                         |
+| Toolbar: New | Modify | Run | Simulated Run | + Queue | Pause | Stop | Retry Failed | HTML | CSV | Theme|
 +---------------------------------------------------------------------------------------------------------+
-| [ Bottom Panel: Live Log Console, Real-time Progress Bar, Speed Metric (MiB/s), Pre-Flight Item Count ] |
+| [ Filter & Queue Bar: Group Filter | Search | + Queue | Up | Down | Run Next | Dequeue | RUN / PREVIEW ]|
+| [ Top Pane: Profiles & Transfer Queue Grid                                                             ]|
+|   Columns: Profile Name | Group | Sync Mode | Status / Queue | Progress / Speed | Last Run | Schedule  |
++---------------------------------------------------------------------------------------------------------+
+| [ Bottom Pane: Open HTML Report | Open CSV | Open TXT | Overall Progress Bar                           ]|
+|   Tab 1: Live Details (VirtualMode Grid + Copied/Skipped/Failed Filter + Search)                       |
+|   Tab 2: Raw Console  (Rolling 150-line CLI stream)                                                    |
++---------------------------------------------------------------------------------------------------------+
+| Status Bar: Active: X | Paused: Y | Queued: Z | Profiles: N                                             |
 +---------------------------------------------------------------------------------------------------------+
 ```
 
 ### Main Screen Components:
-* **Task History Panel (Left)**: Shows previous transfers loaded from `%APPDATA%\DataTransferTool\tasks_v1.json`. Click headers (**Name**, **Status**, **Started**, **Completed**) to sort.
-* **Source Panel (Center)**: Select the source storage provider, authenticate, browse subdirectories, and use the **Include** checklist to select or deselect specific items for transfer.
-* **Target Panel (Right-Top)**: Select the destination storage provider, authenticate, select destination folders, or create new folders.
-* **Task Configuration (Right-Bottom)**: Specify a unique **Task Name**, choose thread limits, and initiate or stop transfers.
-* **Live Console & Status Bar (Bottom)**: Displays real-time syntax-colored log output, progress percentage, transfer speed (KiB/s, MiB/s), and total item counters.
+* **Menu Bar & Action Toolbar (Top)**: Create or modify profiles, launch transfers, run a **Simulated Run (Differences Preview)**, manage the live queue, pause/resume, stop, retry failed files, open HTML/CSV/TXT reports, toggle Dark/Light mode, or open Global Settings.
+* **Profiles & Transfer Queue Grid (Upper Pane)**: Displays all saved profiles (automatically migrating legacy `tasks_v1.json` records on startup) with group filtering, search, live status/speed updates, queue reordering (**Up**, **Down**, **Run Next**, **Dequeue**), and a right-click context menu.
+* **Tabbed Profile Editor Modal (`New` / `Modify`)**: Opens a 5-category window (**1. General**, **2. Source & Destination**, **3. Sync & Safety Rules**, **4. Exclusion Filters**, **5. Schedule**) that can be opened and saved **while another profile is actively transferring**.
+  * **4 Sync Modes**: **Backup (Additive Copy)**, **Mirror (Exact Clone)**, **Move (Delete Source)**, and **2-Way Sync (Bidirectional via `rclone bisync`)** with conflict resolution and `--max-delete` safety caps.
+  * **Windows Task Scheduler Integration (`5. Schedule`)**: Register Hourly, Daily, Weekly, or At-Logon schedules executing headless `-RunProfile "<Name>"` runs.
+* **Live Details & Raw Console (Lower Pane)**: Dynamically displays the active/paused job or saved CSV/log history for whichever profile row is selected, using a fixed-memory ring buffer engineered for 500,000+ files.
+* **Windows System Tray**: Optionally minimize to the System Tray with completion/alert balloon notifications.
 
 ---
 
@@ -203,6 +207,9 @@ Click **Settings** on the left control panel to open the **Configuration Setting
 | **GCS Service Account - JSON Key Path** | `GcsServiceAccountKeyPath` | `""` | **Optional**. Absolute path to a Google Cloud Service Account `.json` key file.<br/>• **Browse Button**: Opens a file picker to select a `.json` key. Automatically validates key structure.<br/>• **Clear Button**: Revokes and clears the active Service Account key, reverting to User OAuth. |
 | **Google Drive API - Client ID** | `DriveClientId` | `""` | **Optional**. Custom Google OAuth2 Client ID from Google Cloud Console. If left blank, Rclone uses its built-in shared public Client ID. |
 | **Google Drive API - Client Secret** | `DriveClientSecret` | `""` | **Optional**. Custom Google OAuth2 Client Secret. Masked with password characters.<br/>• **Show Secret Checkbox**: Toggles visibility of the Client Secret string. |
+| **Auto-Resume on Network Drop / 403 Quota Cooldown** | `AutoResumeOnQuotaOrNet` / `AutoResumeMaxAttempts` | `false` / `3` | **Checkbox & Dropdown (1–5)**. When enabled, automatically waits a 120s cooldown on 403 quota or transient network errors, steps down `TransferThreads` on quota hits, and resumes unattended. |
+| **Minimize to Windows System Tray** | `MinimizeToTray` | `false` | **Checkbox**. When checked, minimizing the main window hides it to the Windows System Tray and shows balloon alerts on transfer completion or errors. |
+| **Disable HTTP/2 for Rclone (`--disable-http2`)** | `DisableHttp2` | `true` | **Optional Checkbox (Default: ON)**. Forces Rclone to use **HTTP/1.1** (one dedicated TLS 1.2/1.3 connection per transfer thread) instead of multiplexing all threads over a single shared HTTP/2 connection.<br/>• **Encryption**: Does **not** weaken security — all traffic remains fully encrypted over HTTPS (TLS 1.2/1.3).<br/>• **When to keep enabled**: Improves GCS bulk upload speeds over VPN/WAN links by avoiding HTTP/2 single-TCP head-of-line congestion.<br/>• **When to uncheck**: For workloads with tens of thousands of tiny files (`<10 KB`), HTTP/2 header compression is slightly faster. |
 | **Save & Apply** | N/A | N/A | **Button**. Saves all settings to `settings.json`, updates environment variables (`GOOGLE_APPLICATION_CREDENTIALS`, `CLOUDSDK_PYTHON`, `PATH`), updates `rclone_persistent.conf`, and closes the settings modal. |
 | **Help / Guide** | N/A | N/A | **Button**. Opens the official online user documentation in your default web browser. |
 
@@ -236,21 +243,25 @@ Click **Custom Filters** on the left control panel to open the **Exclusion Filte
 - All tasks are saved persistently in `%APPDATA%\DataTransferTool\tasks_v1.json`.
 - Click any header column (**Name**, **Status**, **Started**, **Completed**) in the Transfer History table to sort rows ascending or descending.
 
-### 4.2 Inspecting vs Resuming Tasks
-- **Single-Click**: Selects a task row in **Read-Only** mode to inspect historical parameters, endpoints, and previous logs without altering current UI input controls.
-- **Double-Click (Resume / Edit Mode)**: Double-click an `Error`, `Aborted`, or `Active` task row. The tool:
-  1. Restores the exact Source & Destination providers, paths, project IDs, and thread counts.
-  2. Re-establishes storage connections.
-  3. Re-selects the exact **Include** checklist state.
-  4. Enables you to click **START TRANSFER** to resume copying remaining files without re-transferring unchanged files.
+### 4.2 Preemptible Pause, Live Queue, Simulated Run, & Smart Resume
+- **Preemptible Pause & Instant Resume**: Click **PAUSE** on a running profile to suspend its process tree cleanly in `<5ms`. While paused, you can immediately start another profile or create/queue new profiles, then click **RESUME** on the paused profile anytime to continue from the exact byte/file with zero directory re-scan.
+- **Live Queue Reordering**: Add multiple profiles via **+ Queue** and rearrange waiting items on demand with **Up**, **Down**, **Run Next**, or **Dequeue** while a transfer is running.
+- **Simulated Run (Differences Preview)**: Click **PREVIEW / Simulated Run** to execute `--dry-run` and inspect every planned Copy, Delete, and Skip action (with estimated transfer size) in a filterable modal before clicking **Proceed & Run Now**.
+- **Smart Resume & Retry Failed Files Only**: Select any `Error`, `Aborted`, or `Auth Expired` profile (including legacy `v1.1.x` records auto-migrated from `tasks_v1.json`) and click **RUN / RESUME** for a full fast-list resume, or click **Retry Failed** to retry only previously failed paths via `rclone --files-from-raw --no-traverse`.
+- **Headless Scheduled Execution**: Profiles scheduled in **Modify Profile -> 5. Schedule** run unattended via Windows Task Scheduler (`schtasks.exe`) using:
+  ```powershell
+  powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File .\data_transfer_tool.ps1 -RunProfile "MyProfileName"
+  ```
 
 ### 4.3 Task Duplication
 - Select any past task in the list and click **Duplicate**.
 - Creates a copy of the task parameters with a `(Copy)` suffix, allowing quick setup for similar transfer jobs.
 
-### 4.4 Audit Logs
-- Every completed, aborted, or errored job automatically writes an audit log to `C:\data_transfer_log\<TaskName>_<Timestamp>.txt`.
-- Audit logs record execution start/end timestamps, duration, source/target endpoints, process exit codes, total processed item counts, copied item counts, skipped item counts, and full execution output streams.
+### 4.4 High-Scale Audit Logs (HTML, CSV, & Text)
+- Designed for **500,000+ file** transfers with flat memory usage (`~1–5 MB` ring buffer) and disk-backed streaming:
+  - **Interactive HTML Audit Report (`C:\data_transfer_log\<TaskName>_<Timestamp>.html`)**: Click **Open HTML Report** to view KPI summary cards, all Errors & Warnings, and a searchable/filterable table in your browser.
+  - **Full Structured CSV Event Log (`C:\data_transfer_log\<TaskName>_<Timestamp>_events.csv`)**: Click **Open CSV** to inspect every copied, skipped, and failed file (with exact byte sizes, speed, and reason) in Excel or PowerShell.
+  - **Raw Text Audit Log (`C:\data_transfer_log\<TaskName>_<Timestamp>.txt`)**: Streamed directly to disk for legacy compliance.
 
 ---
 
@@ -268,10 +279,120 @@ Click **Custom Filters** on the left control panel to open the **Exclusion Filte
 
 ---
 
+## 6. Changelog
+
+### `v2.1.4` (2026-11-30)
+- **Made `Disable HTTP/2 for Rclone (--disable-http2)` Enabled by Default**: Changed the default of `DisableHttp2` to `true` for new installs and existing configs missing the key (respecting explicit user uncheck once saved).
+- **Fixed Progress Text Cutoff & App-Wide UI Text Clipping**:
+  - Converted the bottom-right progress area (`$PnlLogRight`) to an auto-sizing `FlowLayoutPanel` so long labels like `Progress (FRAM_backup-gcs): 92% | ETA 2h 14m` or `Scanning (...): 12% (14250/121346)` never cut off.
+  - Widened the Profiles grid `Progress / Speed` column (`185px`), enabled hover cell tooltips (`ShowCellToolTips`) on both `$DgvProfiles` and `$DgvDetails`, anchored `$LblEventStats` with `AutoEllipsis`, and expanded the HTTP/2 help label height (`44px`) in **Configuration Settings**.
+- **Added Live Scanning Progress & Live Details Visibility During Resume**:
+  - During `--fast-list` directory scanning and file comparison on resume, the progress bar now animates (`Marquee` during listing, or exact `%` of `StatsChecks / StatsTotalChecks`), the Profiles grid and progress header display live checked counts & elapsed time, the pinned Live Details banner shows currently comparing files, and **Live Details** displays live `SCANNING` rows (`Time = SCAN`) until uploads begin.
+
+### `v2.1.3` (2026-11-30)
+- **Added Optional `Disable HTTP/2 for Rclone (--disable-http2)` Setting**:
+  - Added a **Disable HTTP/2 for Rclone (`--disable-http2`; use HTTP/1.1)** checkbox with inline explanatory help text in **Configuration Settings** (persisted as `DisableHttp2` in `settings.json`, default `false`).
+  - When enabled, passes `--disable-http2` to Rclone so each transfer thread uses its own TLS 1.2/1.3 HTTP/1.1 connection instead of sharing one HTTP/2 TCP connection (preserving full HTTPS encryption in transit while helping GCS bulk upload throughput over VPN/WAN).
+  - Documented the setting, encryption parity, and workload trade-offs in `USER_GUIDE.md` Section 3.1.
+
+### `v2.1.2` (2026-11-30)
+- **Added Live `Size` & Rolling `Speed` Telemetry for `gcloud storage` (`LOCAL <-> GCS`)**: `Parse-JobLogLine` now resolves local file byte sizes via `.NET FileInfo` on `Copying file://...` events and computes rolling transfer speed (`MB/s`) and cumulative session bytes for Live Details, Profiles grid, and HTML reports.
+- **Extracted Readable URL-Decoded Paths on CLI Errors**: Replaced generic `(CLI Error)` labels with the actual URL-decoded `gs://...` or local file path extracted from `ERROR:` lines (converting `%2F` / `%20` to `/` and spaces).
+- **Added Mirror Mode Engine-Switch Warning (`LastEngineUsed`)**: Tracks whether a profile last ran with `Rclone` or `gcloud` and prompts a safety confirmation warning before switching engines on a **Mirror** profile to prevent unintended deletions of directory markers or differently-excluded objects.
+
+### `v2.1.1` (2026-11-30)
+- **Fixed 5x Redundant Rescans During Simulated Run (`--retries 1`)**: `Build-ProfileCommandPlan` now passes `--retries 1` during `--dry-run` previews (retaining `--retries 5` for real transfers) so IO/permission errors on large directories do not trigger 5 repeated full-tree scans or inflate `Missing/To Copy` counts.
+- **Fixed Non-File Error Path Prefixes (`Format-FullSourcePath`)**: Prevented prepending the local source drive (e.g., `F:\`) to sentinel error labels (`(Transfer Error)`, `(CLI Error)`) and Rclone remote descriptions (`GCS bucket ...`), eliminating display artifacts like `F:\(Transfer Error)` and `F:\GCS bucket ...`.
+- **Added One-Click `Errors Only (N)` Toggle in Simulated Run Preview**: Added an **`Errors Only (N)`** button in the Preview modal (backed by the dedicated failures buffer) so all `Access is denied` / IO error paths can be isolated in one click even on 100k+ file scans, and kept the live status banner focused on actionable file paths.
+
+### `v2.1.0` (2026-11-30)
+- **Live Non-Blocking Simulated Run (Differences Preview) Status Modal**:
+  - Clicking **PREVIEW / Simulated Run** now opens the Differences Preview modal immediately instead of waiting for `--dry-run` to finish on large (`100k+` file) directories.
+  - Displays a live animated scan progress bar, elapsed timer, real-time counters (**Checked/Matched**, **Missing/To Copy + estimated size**, **Delete**, **Errors**, **Exclusions**), a live currently-comparing / latest-difference status banner, real-time streaming rows in the table, and a **Cancel Scan** button that cleanly stops the scan at any time.
+  - Keeps **Proceed & Run Now** disabled during scanning and automatically enables it once comparison completes.
+
+### `v2.0.9` (2026-11-30)
+- **Fixed HTML Audit Report Column Spacing (`Time` & `Status`)**: Applied `white-space: nowrap` and dedicated padding (`.col-nw`) to `Time`, `Status`, `Size`, and `Speed` columns in both the Errors summary and main Event Details table so timestamps and status badges (`FAILED`, `COPIED`, `SKIPPED`) never wrap awkwardly onto two lines.
+- **Upgraded HTML Audit Report with Live-Details-Style Filtering, Search & Sorting**:
+  - Made **Errors & Warnings** cleanly collapsible (`<details>`) so **Transfer Event Details** is immediately visible without scrolling.
+  - Added combinable **`Copied` / `Skipped` / `Failed / Warn`** checkboxes, one-click **`All` / `Copied Only` / `Skipped Only` / `Failed Only`** pills (plus clickable KPI summary cards), instant search with a **Clear** button, and clickable **ascending/descending column sorting** across `Time`, `Status`, `File / Object`, `Size` (byte-aware), `Speed` (rate-aware), and `Reason`.
+
+### `v2.0.8` (2026-11-30)
+- **Fixed GCS Bucket & Project Wipe When Saving Profile From Non-Endpoint Tabs**: Fixed `Save-ProfileFromEditor` to check `$Global:SrcProvider` / `$Global:DstProvider` instead of `$CmbDstBucList.Visible` / `$CmbDstProjList.Visible` (which returned `$false` whenever Tab 2 `2. Source & Destination` was hidden, silently clearing `DstBuc` to `""` and causing `gs:///...` / `can't make bucket without project number` errors on resume).
+- **Added Pre-Flight GCS Bucket Validation**: Added `Test-ProfileEndpointsReady` before `Start-ProfileJob` and `Show-SimulatedRunDialog` so any profile with a missing or invalid GCS bucket immediately displays a clear warning instead of failing mid-transfer.
+- **Added `--gcs-no-check-bucket` & Numeric Project-Number Guard**: Prevented Rclone from attempting bucket creation on existing GCS buckets and restricted `--gcs-project-number` to numeric values only.
+
+### `v2.0.7` (2026-11-30)
+- **Fixed Missing Buttons in `4. Exclusion Filters` & Added Global Exclusion Filters**:
+  - Refactored Profile Editor Tab 4 (`4. Exclusion Filters`) to a dock-safe layout so **`+ Add Pattern`**, **`Edit Selected`**, **`- Remove`**, **`Reset Defaults`**, and **`Edit Global Filters...`** are always visible at every window size/DPI (plus double-click to edit patterns).
+  - Added **Global Exclusion Filters** (`Settings -> Global Exclusion Filters...`, inside **Configuration Settings**, and from Tab 4) with additive runtime merging across all profiles, controlled per-profile via the **`Also apply Global Exclusion Filters`** checkbox (enabled by default).
+- **Fixed Clipped Help Text in `Configuration Settings`**:
+  - Expanded multi-line help labels for Service Account and Google Drive Custom OAuth sections so second lines are never hidden behind input fields, and set `UseMnemonic = $false` so `&` characters render cleanly.
+- **Added Right-Click `Assign to Group >` Context Menu**:
+  - Right-clicking any profile in the main Profiles grid now selects the row and provides a dynamic **`Assign to Group >`** submenu listing all existing groups (with a checkmark on the current group) plus **`+ New Group...`**.
+
+### `v2.0.6` (2026-11-30)
+- **Unified 3-Mode GCS Authentication Switcher & Scoped Instant Sign-Out**:
+  - Upgraded the GCS Auth dropdown in Source/Target panels to explicitly select **`GCS OAuth (gcloud SDK)`**, **`GCS OAuth (Rclone)`**, or **`Service Account (.json)`** — automatically syncing when **Force Rclone Engine** is selected in the Profile Editor.
+  - Made **Sign Out** mode-scoped and fast: signing out of **GCS OAuth (Rclone)** clears `[GCSBridge]` in `<1s` without touching `gcloud`, and signing out of **GCS OAuth (gcloud SDK)** clears `gcloud` credentials without auto-switching to Rclone.
+- **Fixed Dark Mode `Login/Auth` Contrast & Button Overlap**:
+  - Replaced stacked `Login/Auth` + `Sign Out` buttons with a clean visibility swap (high-contrast blue/white `Login/Auth` when disconnected; readable `Sign Out` when connected) and added a global Dark Mode disabled-button `Paint` handler so disabled buttons never render black-on-dark.
+- **Fixed Missing Empty GCS Folders in Directory Browser**:
+  - Added direct GCS JSON API v1 listing (`delimiter=/&includeFoldersAsPrefixes=true`) using the active Rclone OAuth or `gcloud`/Service Account bearer token so empty folders created in the Google Cloud Console and Managed/HNS folders always appear in the browser (with automatic fallback to `rclone lsjson` / `gcloud storage ls`).
+
+### `v2.0.5` (2026-11-30)
+- **Fixed Per-Profile Exclusion Filters & Folder Checkboxes**:
+  - Added `ConvertTo-RcloneExcludePatterns` and `--ignore-case` so default/custom Windows-style patterns (e.g., `*\thumbs.db`, `*\System Volume Information\`, `*.tmp`, `Archive\`, or bare folder/file names) are properly normalized into depth-independent, case-insensitive Rclone `--exclude-from` rules (`**/thumbs.db`, `**/Archive/**`, etc.).
+  - Fixed `Save-ProfileFromEditor` so modifying a profile without reloading the Source folder tree in Tab 2 preserves existing folder checkboxes (`Exclusions` and `IncludedItems`) instead of clearing them.
+  - Unified Rclone execution to run a single root command with `--exclude-from` instead of splitting into per-subfolder runs, preserving full relative paths and running `--fast-list` only once.
+- **Full Source Paths & True Matched/Unchanged Counts in Simulated Run Preview**:
+  - Added `Format-FullSourcePath` and widened the Preview **File / Object (Full Source Path)** column (`620px`, with hover tooltips) so every planned item displays its complete source path (e.g., `E:\FRAM\...` or `gs://bucket/...`).
+  - Wired Rclone's `stats.checks` into Simulated Run KPIs so **Matched/Unchanged** reflects all verified source-to-destination files alongside active exclusion rule counts.
+
+### `v2.0.4` (2026-11-30)
+- **Fixed Item Count / Button Overlap & Status Column Truncation**: Replaced fixed X-coordinates in the bottom header bar with a left-docked `FlowLayoutPanel` so long item/byte counters (e.g., `Item(s): 63095 of 73057 (543.39 GB / 587.88 GB)`) never overlap the **Open HTML Report**, **Open CSV**, or **Open TXT** buttons, and widened the Live Details `Status` column to `98px` so `TRANSFERRING` displays in full.
+- **Fixed Stale HTML Report While Running**: Clicking **Open HTML Report** during an active or paused transfer now flushes the live CSV stream (using `FileShare.ReadWrite`) and generates a fresh on-demand HTML snapshot (`Status: Running` / `Paused`) instead of opening an outdated report from a prior run.
+- **All-Objects Paginated HTML Report + 2,500-Row Live Details Memory Cap**:
+  - Capped the in-memory **Live Details** ring buffer (`TransferEventStore`) at **2,500 rows** to keep desktop RAM flat on massive jobs.
+  - Upgraded `Write-HtmlAuditReport` with a fast C# `BuildHtmlDataPayload` exporter that embeds **100% of retained transfer objects** from `_events.csv` as compact JS data with client-side pagination (`250 / 500 / 1000` rows/page) and instant search/filtering across all 60,000+ rows.
+
+### `v2.0.3` (2026-11-29)
+- **Fixed Immediate Rclone Exit Code 2 on GCS Transfers**: Removed the unsupported `--gcs-chunk-size` flag from GCS Rclone commands (retaining `--drive-chunk-size 64M` for Google Drive only, along with `--transfers`, `--checkers`, `--multi-thread-streams 4`, and `--buffer-size 32M`).
+- **Fixed Silent CLI Error Dropping in Raw Console & Audit Logs**: Updated `Parse-JobLogLine` to match mixed-case Rclone/gcloud CLI errors (`Error:`, `Fatal error:`, `unknown flag`) case-insensitively and added a non-zero exit fallback event in `Complete-ProfileJob` so CLI errors always appear in Raw Console, CSV, and HTML reports.
+- **Fixed Blank HTML Audit Report on Resumed Transfers**: Updated `Write-HtmlAuditReport` to backfill recent events and failures from the cumulative `_events.csv` on disk whenever a resumed session has fewer events in memory, and display cumulative copied counts/bytes across resume sessions.
+
+### `v2.0.2` (2026-11-29)
+- **Fixed Severe Multi-Threading Bottleneck on GCS & Local Transfers**: Removed unconditional `--tpslimit` and `--drive-pacer-min-sleep 50ms` from non-Google-Drive Rclone transfers so GCS and Local jobs run at full unthrottled parallelism.
+- **Provider-Aware Rclone & `gcloud storage` Concurrency Tuning**:
+  - Expanded selectable **Transfer Threads** from `1-6` to **`1-16`** in both Global Settings and the Profile Editor (`Worker Threads`).
+  - **GCS / Local**: Automatically sets `--checkers = max(8, 2 x transfers)`, `--multi-thread-streams 4`, `--gcs-chunk-size 64M`, and `--buffer-size 32M`.
+  - **Google Drive**: Auto-caps concurrent transfers at `4` with `--tpslimit` and `--drive-pacer-min-sleep 50ms` + `--drive-chunk-size 64M` to prevent `403` quota errors (logging an explicit note when capped).
+  - **`gcloud storage`**: Maps configured thread counts to `CLOUDSDK_STORAGE_PROCESS_COUNT` and `CLOUDSDK_STORAGE_THREAD_COUNT`.
+- **Added Live Multi-Threading Observability (Raw Console & Live Details)**:
+  - Logs an **Effective Concurrency Header** and sanitized CLI command at the start of every job in **Raw Console** and the `.txt` audit log.
+  - Emits a clean human-readable `[STATS] Active Threads: N/M | Speed | Bytes (%) | ETA` line every 3 seconds in **Raw Console**.
+  - Displays `Threads: N/M active` in the pinned **Live Details** active-transfer banner.
+
+### `v2.0.1` (2026-11-29)
+- **Fixed Premature `100%` Progress & Frozen Total Item Counts**: `Parse-JobLogLine` now continuously parses Rclone's 3-second `stats` JSON updates so `TotalItems`, `BytesTransferred`, `TotalBytes`, and `ETA` update dynamically throughout long-running transfers. Running progress is calculated from transferred/total bytes (with item-count fallback) and capped at `99%` until the transfer process exits.
+- **Added Real-Time In-Flight File Display (`TRANSFERRING`)**: Added a pinned live transfer banner at the top of the **Live Details** tab and live `TRANSFERRING` rows (`Time = LIVE`) showing currently transferring files, per-file `%`, transferred/total bytes, and live transfer speed without polluting completed CSV audit logs.
+- **Fixed Windows PowerShell 5.1 8.3 Short `%TEMP%` Path Compatibility**: Replaced PowerShell `-LiteralPath` file cmdlets on `%TEMP%` paths with native `.NET` `System.IO.File` / `FileInfo` APIs across job streaming, retry-failed temp lists, simulated runs, and exit cleanup to prevent path resolution errors on short-name temp directories (`~1`).
+- **Fixed PowerShell 5.1 / `ps2exe` WinForms Collection Initialization**: Replaced untyped `Object[]` `.AddRange(@(...))` calls on `DataGridView.Columns`, `MenuStrip`, `ToolStrip`, and `StatusStrip` with explicit typed `.Add()` loops, and normalized script encoding to pure ASCII.
+- **Fixed Legacy Migrated Profile Display & Schema Defaults**: Ensured migrated `tasks_v1.json` records populate all required profile properties (`StartDate`, `CompleteDate`, `Exclusions`, `CustomFilters`) and display `Completed` instead of `100% (0 copied)` when legacy byte/item counters are zero.
+
+### `v2.0.0` (2026-11-29)
+- **Profile Manager Desktop Architecture**: Upgraded the interface to a full profile-driven desktop layout with MenuStrip, Action ToolStrip, StatusStrip, System Tray (`NotifyIcon`), Group Filtering, Live Search, and a split Profiles/Queue grid + Live Details/Raw Console bottom pane.
+- **4 Sync Modes & Differences Preview**: Added `Backup`, `Mirror`, `Move`, and `Two-Way Sync` (`rclone bisync`) modes plus a pre-run **Simulated Run (Differences Preview)** modal (`--dry-run`).
+- **Preemptible Pause/Resume & Live Queue**: Added non-blocking `100ms` timer-driven job execution, `<5ms` process-tree suspend/resume, live queue reordering (**Up**, **Down**, **Run Next**, **Dequeue**), and non-blocking 5-category Tabbed Profile Editor.
+- **High-Scale 500k+ Event Logging & Scheduled CLI**: Added disk-backed `TransferEventStore` (`HTML`, `CSV`, and `TXT` logs) and Windows Task Scheduler integration with `-RunProfile "<Name>"` headless execution.
+
+---
+
 ## Guide Maintenance Policy
 
 This `USER_GUIDE.md` is maintained in sync with `data_transfer_tool.ps1`. Whenever a new version of the PowerShell script is released:
-1. The **Version & Compatibility** header at the top of this guide is updated to match the script title (e.g., `v1.1.50`).
-2. Any new configuration parameters, UI controls, CLI flags, or authentication mechanisms are added to the corresponding sections.
-3. Obsolete instructions or legacy workflows are revised or archived.
+1. The **Version & Compatibility** header at the top of this guide is updated to match the script version (e.g., `v2.0.1`), incrementing the patch/minor version after bug fixes.
+2. A dated entry summarizing all bug fixes and enhancements is added under **Section 6. Changelog**.
+3. Any new configuration parameters, UI controls, CLI flags, or authentication mechanisms are added to the corresponding sections.
+4. Obsolete instructions or legacy workflows are revised or archived.
 
