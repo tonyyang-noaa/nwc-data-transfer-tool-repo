@@ -1125,7 +1125,7 @@ function Save-Tasks { $Global:Tasks | ConvertTo-Json -Depth 10 | Out-File -Liter
 
 # --- 2. GUI INITIALIZATION (PROFILE MANAGER DESKTOP ARCHITECTURE v2.0.0) ---
 $Form = New-Object System.Windows.Forms.Form
-$Global:AppVersion = "2.1.10"
+$Global:AppVersion = "2.1.13"
 $Form.Text = "Data Transfer Tool v$($Global:AppVersion)"
 $ScreenArea = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
 $AppWidth = 1280; $AppHeight = if ($ScreenArea.Height -lt 850) { [math]::Max(720, $ScreenArea.Height - 50) } else { 840 }
@@ -1392,10 +1392,11 @@ $TabRaw = New-Object System.Windows.Forms.TabPage; $TabRaw.Text = "Raw Console"
 
 $PFilterBar = New-Object System.Windows.Forms.Panel; $PFilterBar.Dock = "Top"; $PFilterBar.Height = 28
 $ChkShowCopied = New-Object System.Windows.Forms.CheckBox; $ChkShowCopied.Text = "Copied"; $ChkShowCopied.Checked = $true; $ChkShowCopied.AutoSize = $true; $ChkShowCopied.Location = New-Object System.Drawing.Point(6, 5); $PFilterBar.Controls.Add($ChkShowCopied)
-$ChkShowFailed = New-Object System.Windows.Forms.CheckBox; $ChkShowFailed.Text = "Failed / Warn"; $ChkShowFailed.Checked = $true; $ChkShowFailed.AutoSize = $true; $ChkShowFailed.Location = New-Object System.Drawing.Point(78, 5); $PFilterBar.Controls.Add($ChkShowFailed)
-$LblLogSearch = New-Object System.Windows.Forms.Label; $LblLogSearch.Text = "Filter:"; $LblLogSearch.AutoSize = $true; $LblLogSearch.Location = New-Object System.Drawing.Point(182, 7); $PFilterBar.Controls.Add($LblLogSearch)
-$TxtLogSearch = New-Object System.Windows.Forms.TextBox; $TxtLogSearch.Location = New-Object System.Drawing.Point(220, 4); $TxtLogSearch.Size = New-Object System.Drawing.Size(180, 20); $TxtLogSearch.BorderStyle = "FixedSingle"; $PFilterBar.Controls.Add($TxtLogSearch)
-$LblEventStats = New-Object System.Windows.Forms.Label; $LblEventStats.Text = "Showing: 0 | Copied: 0 | Skipped/Unchanged: 0 | Failed: 0"; $LblEventStats.AutoSize = $false; $LblEventStats.AutoEllipsis = $true; $LblEventStats.Location = New-Object System.Drawing.Point(412, 7); $LblEventStats.Size = New-Object System.Drawing.Size(836, 18); $LblEventStats.Anchor = "Top, Left, Right"; $PFilterBar.Controls.Add($LblEventStats)
+$ChkShowSkipped = New-Object System.Windows.Forms.CheckBox; $ChkShowSkipped.Text = "Skipped"; $ChkShowSkipped.Checked = $true; $ChkShowSkipped.AutoSize = $true; $ChkShowSkipped.Location = New-Object System.Drawing.Point(78, 5); $PFilterBar.Controls.Add($ChkShowSkipped)
+$ChkShowFailed = New-Object System.Windows.Forms.CheckBox; $ChkShowFailed.Text = "Failed / Warn"; $ChkShowFailed.Checked = $true; $ChkShowFailed.AutoSize = $true; $ChkShowFailed.Location = New-Object System.Drawing.Point(154, 5); $PFilterBar.Controls.Add($ChkShowFailed)
+$LblLogSearch = New-Object System.Windows.Forms.Label; $LblLogSearch.Text = "Filter:"; $LblLogSearch.AutoSize = $true; $LblLogSearch.Location = New-Object System.Drawing.Point(258, 7); $PFilterBar.Controls.Add($LblLogSearch)
+$TxtLogSearch = New-Object System.Windows.Forms.TextBox; $TxtLogSearch.Location = New-Object System.Drawing.Point(296, 4); $TxtLogSearch.Size = New-Object System.Drawing.Size(180, 20); $TxtLogSearch.BorderStyle = "FixedSingle"; $PFilterBar.Controls.Add($TxtLogSearch)
+$LblEventStats = New-Object System.Windows.Forms.Label; $LblEventStats.Text = "Showing: 0 | Copied: 0 | Skipped/Unchanged: 0 | Failed: 0"; $LblEventStats.AutoSize = $false; $LblEventStats.AutoEllipsis = $true; $LblEventStats.Location = New-Object System.Drawing.Point(488, 7); $LblEventStats.Size = New-Object System.Drawing.Size(760, 18); $LblEventStats.Anchor = "Top, Left, Right"; $PFilterBar.Controls.Add($LblEventStats)
 
 $PnlActiveTransfer = New-Object System.Windows.Forms.Panel; $PnlActiveTransfer.Dock = "Top"; $PnlActiveTransfer.Height = 26; $PnlActiveTransfer.Visible = $false
 $LblActiveTransfer = New-Object System.Windows.Forms.Label; $LblActiveTransfer.Dock = "Fill"; $LblActiveTransfer.Font = New-Object System.Drawing.Font("Consolas", 8.5, [System.Drawing.FontStyle]::Bold); $LblActiveTransfer.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft; $LblActiveTransfer.AutoEllipsis = $true; $LblActiveTransfer.Padding = New-Object System.Windows.Forms.Padding(6, 0, 6, 0); $LblActiveTransfer.Text = ""
@@ -1826,7 +1827,7 @@ $Global:ActiveStoreRef = $Global:EventStore
 function Refresh-DetailsGrid([bool]$scrollToBottom = $false) {
     $store = if ($Global:ActiveStoreRef) { $Global:ActiveStoreRef } else { $Global:EventStore }
     if (-not $DgvDetails -or -not $store) { return }
-    $Global:FilteredEvents = $store.BuildFilteredView($ChkShowCopied.Checked, $ChkShowCopied.Checked, $ChkShowFailed.Checked, $TxtLogSearch.Text.Trim())
+    $Global:FilteredEvents = $store.BuildFilteredView($ChkShowCopied.Checked, $ChkShowSkipped.Checked, $ChkShowFailed.Checked, $TxtLogSearch.Text.Trim())
     $activeJob = if ($Global:SelectedProfileId -and $Global:ActiveJobs.ContainsKey($Global:SelectedProfileId)) { $Global:ActiveJobs[$Global:SelectedProfileId] } else { $null }
     if ($activeJob -and $activeJob.ActiveTransfers -and $activeJob.ActiveTransfers.Count -gt 0) {
         $searchQ = $TxtLogSearch.Text.Trim().ToLowerInvariant()
@@ -1890,6 +1891,24 @@ function Refresh-DetailsGrid([bool]$scrollToBottom = $false) {
             $evScan.Reason = "Scanning directories and comparing existing files ($chkSummary | Elapsed $elStr)"
             [void]$Global:FilteredEvents.Add($evScan)
         }
+    } elseif ($activeJob -and -not $activeJob.IsPaused -and (($activeJob.TotalBytes -gt 0 -and $activeJob.BytesTransferred -lt $activeJob.TotalBytes) -or ($activeJob.LastSpeed -and $activeJob.LastSpeed -ne "N/A"))) {
+        $pmLive = Get-JobProgressMetrics $activeJob
+        $elStr = if ($activeJob.PSObject.Properties['Stopwatch'] -and $activeJob.Stopwatch) { $activeJob.Stopwatch.Elapsed.ToString("hh\:mm\:ss") } else { "00:00:00" }
+        $szDisp = if ($activeJob.TotalBytes -gt 0) { "$([DataTransferTool.TransferEventStore]::FormatBytes($activeJob.BytesTransferred)) / $([DataTransferTool.TransferEventStore]::FormatBytes($activeJob.TotalBytes))" } else { [DataTransferTool.TransferEventStore]::FormatBytes($activeJob.BytesTransferred) }
+        $spdDisp = if ($activeJob.LastSpeed -and $activeJob.LastSpeed -ne "N/A") { $activeJob.LastSpeed } else { "Active" }
+        if ($PnlActiveTransfer) {
+            $PnlActiveTransfer.Visible = $true
+            $LblActiveTransfer.Text = "Active Transfer ($($pmLive.Percent)% | $szDisp @ $spdDisp$($pmLive.EtaText) | Elapsed: $elStr)  |  Uploading / finalizing in background..."
+        }
+        $evLiveFb = New-Object DataTransferTool.TransferEvent
+        $evLiveFb.Time = "LIVE"
+        $evLiveFb.Status = "TRANSFERRING"
+        $evLiveFb.File = "(Active Background Transfer)"
+        $evLiveFb.SizeBytes = $activeJob.TotalBytes
+        $evLiveFb.SizeHuman = $szDisp
+        $evLiveFb.Speed = $spdDisp
+        $evLiveFb.Reason = "Transferring / finalizing ($($pmLive.Percent)%$($pmLive.EtaText))"
+        [void]$Global:FilteredEvents.Add($evLiveFb)
     } else {
         if ($PnlActiveTransfer) { $PnlActiveTransfer.Visible = $false; $LblActiveTransfer.Text = "" }
     }
@@ -1909,6 +1928,7 @@ function Refresh-DetailsGrid([bool]$scrollToBottom = $false) {
 }
 
 $ChkShowCopied.Add_CheckedChanged({ Refresh-DetailsGrid $false })
+$ChkShowSkipped.Add_CheckedChanged({ Refresh-DetailsGrid $false })
 $ChkShowFailed.Add_CheckedChanged({ Refresh-DetailsGrid $false })
 $TxtLogSearch.Add_TextChanged({ Refresh-DetailsGrid $false })
 
@@ -3451,6 +3471,37 @@ $Global:CsvLoadTimer.Add_Tick({
     }
 })
 
+function Get-LogFileTailFast([string]$filePath, [int]$maxLines = 300, [int]$maxBytes = 65536) {
+    if ([string]::IsNullOrWhiteSpace($filePath) -or -not [System.IO.File]::Exists($filePath)) { return "" }
+    try {
+        $fs = New-Object System.IO.FileStream($filePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        try {
+            $len = $fs.Length
+            if ($len -le 0) { return "" }
+            $truncated = $false
+            if ($len -gt $maxBytes) {
+                [void]$fs.Seek(($len - $maxBytes), [System.IO.SeekOrigin]::Begin)
+                $truncated = $true
+            }
+            $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8)
+            if ($truncated) { [void]$sr.ReadLine() }
+            $chunk = $sr.ReadToEnd()
+            $sr.Close()
+        } finally { $fs.Close() }
+        if ([string]::IsNullOrEmpty($chunk)) { return "" }
+        $lines = ($chunk -replace "`r`n", "`n" -replace "`r", "`n") -split "`n"
+        if ($lines.Count -gt $maxLines) {
+            $lines = $lines[($lines.Count - $maxLines)..($lines.Count - 1)]
+            $truncated = $true
+        }
+        $body = ($lines -join "`r`n")
+        if ($truncated) {
+            return ("... [Showing last $($lines.Count) lines of raw log. Click 'Open TXT' for full file: $filePath] ...`r`n" + $body)
+        }
+        return $body
+    } catch { return "" }
+}
+
 function Select-ProfileInBottomPane([string]$profileId) {
     $Global:SelectedProfileId = $profileId
     $Global:CurrentTaskId = $profileId
@@ -3490,7 +3541,14 @@ function Select-ProfileInBottomPane([string]$profileId) {
         $Global:ActiveCsvLogPath = if ($p.PSObject.Properties['CsvLogPath']) { $p.CsvLogPath } else { "" }
         $Global:ActiveHtmlLogPath = if ($p.PSObject.Properties['HtmlLogPath']) { $p.HtmlLogPath } else { "" }
         $RtbLog.Clear()
-        $RtbLog.Text = if ($p.LogData) { Get-LogTailPreview -rawLog $p.LogData -maxLines 200 -logFilePath $p.LogFilePath } else { "No execution logs yet for profile '$($p.Name)'." }
+        $tailText = if ($p.PSObject.Properties['LogFilePath'] -and $p.LogFilePath) { Get-LogFileTailFast -filePath $p.LogFilePath -maxLines 300 } else { "" }
+        if (-not [string]::IsNullOrWhiteSpace($tailText)) {
+            $RtbLog.Text = $tailText
+        } elseif ($p.LogData) {
+            $RtbLog.Text = Get-LogTailPreview -rawLog $p.LogData -maxLines 300 -logFilePath $p.LogFilePath
+        } else {
+            $RtbLog.Text = "No execution logs yet for profile '$($p.Name)'."
+        }
         $PrgTotal.Style = "Continuous"
         $PrgTotal.Value = if ($p.Status -eq "Completed") { 100 } else { 0 }
         $LblProgress.Text = "Status ($($p.Name)): $($p.Status)"
@@ -4954,26 +5012,44 @@ function ConvertTo-RcloneExcludePatterns([string]$rawPattern) {
     if ([string]::IsNullOrWhiteSpace($rawPattern)) { return $res }
     $p = ($rawPattern.Trim() -replace '\\', '/')
     while ($p.Contains('//')) { $p = $p -replace '//', '/' }
-    if ($p.StartsWith('*/')) { $p = '**/' + $p.Substring(2) }
+
+    # Patterns like *\System Volume Information\ or *\desktop.ini must match BOTH drive root (/foo) AND nested subfolders (**/foo)
+    if ($p.StartsWith('*/')) {
+        $tail = $p.Substring(2)
+        if ($tail.EndsWith('/')) {
+            $res += ('/' + $tail + '**')
+            $res += ('**/' + $tail + '**')
+        } else {
+            $res += ('/' + $tail)
+            $res += ('**/' + $tail)
+        }
+        return $res
+    }
 
     if ($p.EndsWith('/')) {
         if ($p.StartsWith('/')) {
             $res += ($p + '**')
         } elseif ($p.StartsWith('**/')) {
+            $tail = $p.Substring(3)
+            $res += ('/' + $tail + '**')
             $res += ($p + '**')
         } else {
+            $res += ('/' + $p + '**')
             $res += ('**/' + $p + '**')
         }
         return $res
     }
 
     if (-not $p.Contains('/') -and -not $p.Contains('*') -and -not $p.Contains('?')) {
+        $res += ('/' + $p)
         $res += ('**/' + $p)
+        $res += ('/' + $p + '/**')
         $res += ('**/' + $p + '/**')
         return $res
     }
 
     if (-not $p.Contains('/')) {
+        $res += ('/' + $p)
         $res += ('**/' + $p)
         return $res
     }
@@ -5305,28 +5381,49 @@ function Parse-JobLogLine($job, [string]$rawLine) {
                         if ($null -ne $st.totalBytes) { $job.TotalBytes = [long]$st.totalBytes }
                         if ($null -ne $st.transfers) { $job.StatsTransfers = [long]$st.transfers }
                         if ($null -ne $st.totalTransfers) { $job.StatsTotalTransfers = [long]$st.totalTransfers }
-                        if ($null -ne $st.checks -and $job.PSObject.Properties['StatsChecks']) { $job.StatsChecks = [long]$st.checks }
-                        if ($null -ne $st.totalChecks -and $job.PSObject.Properties['StatsTotalChecks']) { $job.StatsTotalChecks = [long]$st.totalChecks }
+                        if ($null -ne $st.checks -and $job.PSObject.Properties['StatsChecks']) {
+                            $newChk = [long]$st.checks
+                            if ($newChk -gt [long]$job.StatsChecks) { $job.StatsChecks = $newChk }
+                        }
+                        if ($null -ne $st.totalChecks -and $job.PSObject.Properties['StatsTotalChecks']) {
+                            $newTotChk = [long]$st.totalChecks
+                            if ($newTotChk -gt [long]$job.StatsTotalChecks) { $job.StatsTotalChecks = $newTotChk }
+                        }
                         if ($job.PSObject.Properties['CheckingItems']) { $job.CheckingItems = if ($st.checking) { @($st.checking) } else { @() } }
                         if ($null -ne $st.eta) { $job.EtaSeconds = [long]$st.eta } else { $job.EtaSeconds = -1 }
                         $job.ActiveTransfers = if ($st.transferring) { @($st.transferring) } else { @() }
                         $inFlightCnt = $job.ActiveTransfers.Count
-                        $knownTot = [math]::Max([long]$job.StatsTotalTransfers, ($job.Copied + $job.Skipped + $job.Failed + $inFlightCnt))
+                        $knownTot = [math]::Max([long]$job.StatsTotalTransfers, ($job.Copied + $inFlightCnt))
                         if ($knownTot -gt $job.TotalItems) { $job.TotalItems = $knownTot }
                         $job.EventStore.Dirty = $true
                         if (-not $job.IsDryRun) {
                             $mStat = Get-JobProgressMetrics $job
                             $maxT = if ($job.Plan -and $job.Plan.PSObject.Properties['EffectiveThreads'] -and $job.Plan.EffectiveThreads -gt 0) { $job.Plan.EffectiveThreads } else { [int]$Global:AppSettings.TransferThreads }
-                            $etaPart = if ($mStat.EtaText) { " | ETA $($mStat.EtaText)" } else { "" }
-                            $bytesPart = if ($mStat.BytesSummary) { " | $($mStat.BytesSummary)" } else { "" }
-                            Append-JobRawLine $job "[STATS]  Active Threads: $inFlightCnt/$maxT | Speed: $($job.LastSpeed)$bytesPart ($($mStat.Pct)%)$etaPart | Done: $($job.Copied) copied, $($job.Skipped) skipped, $($job.Failed) failed"
+                            $etaPart = if ($mStat.EtaText) { $mStat.EtaText } else { "" }
+                            $effSkpStat = [long]$job.Skipped
+                            if ($job.PSObject.Properties['StatsChecks'] -and [long]$job.StatsChecks -gt 0) {
+                                $chkS = [math]::Max([long]0, ([long]$job.StatsChecks - [long]$job.Copied - [long]$job.Failed))
+                                if ($chkS -gt $effSkpStat) { $effSkpStat = $chkS }
+                            }
+                            Append-JobRawLine $job "[STATS]  Active Threads: $inFlightCnt/$maxT | Speed: $($job.LastSpeed) ($($mStat.Percent)%)$etaPart | Done: $($job.Copied) copied, $effSkpStat skipped, $($job.Failed) failed"
                         }
                     }
                 } catch {
                     $spVal = [DataTransferTool.TransferEventStore]::FastExtractJsonDouble($l, "speed")
                     if ($spVal -gt 0) { $job.LastSpeed = [DataTransferTool.TransferEventStore]::FormatBytes([long]$spVal) + "/s" }
+                    $bVal = [DataTransferTool.TransferEventStore]::FastExtractJsonLong($l, "bytes")
+                    if ($bVal -gt 0) { $job.BytesTransferred = $bVal }
+                    $tbVal = [DataTransferTool.TransferEventStore]::FastExtractJsonLong($l, "totalBytes")
+                    if ($tbVal -gt 0) { $job.TotalBytes = $tbVal }
+                    $trVal = [DataTransferTool.TransferEventStore]::FastExtractJsonLong($l, "transfers")
+                    if ($trVal -gt 0) { $job.StatsTransfers = $trVal }
                     $stTot = [DataTransferTool.TransferEventStore]::FastExtractJsonLong($l, "totalTransfers")
-                    if ($stTot -gt $job.TotalItems) { $job.TotalItems = $stTot }
+                    if ($stTot -gt 0) { $job.StatsTotalTransfers = $stTot; if ($stTot -gt $job.TotalItems) { $job.TotalItems = $stTot } }
+                    $etaVal = [DataTransferTool.TransferEventStore]::FastExtractJsonLong($l, "eta")
+                    if ($etaVal -ge 0) { $job.EtaSeconds = $etaVal }
+                    $chkVal = [DataTransferTool.TransferEventStore]::FastExtractJsonLong($l, "checks")
+                    if ($job.PSObject.Properties['StatsChecks'] -and $chkVal -gt [long]$job.StatsChecks) { $job.StatsChecks = $chkVal }
+                    $job.EventStore.Dirty = $true
                 }
             } elseif ($job.IsDryRun -and $jObj -and $jMsg -match "(?i)Skipped (copy|move|update) as --dry-run") {
                 $job.EventStore.AddEvent($evTime, "COPIED", $jObj, $jSize, "", "Will Copy/Update (Dry Run)", "")
@@ -5523,8 +5620,9 @@ function Start-ProfileJob([string]$profileId, [bool]$retryFailedOnly = $false, [
     $logDir = "C:\data_transfer_log\"
     if (-not (Test-Path -LiteralPath $logDir)) { try { New-Item -ItemType Directory -Path $logDir -Force | Out-Null } catch {} }
 
-    $logPath = Join-Path $logDir "${cleanName}_${startTimeSafe}_${runTag}.txt"
-    $csvLogPath = Join-Path $logDir "${cleanName}_${startTimeSafe}_${runTag}_events.csv"
+    $appendResumeLogs = ($isResumeRun -and (-not $retryFailedOnly))
+    $logPath = if ($appendResumeLogs -and $p.LogFilePath -and [System.IO.File]::Exists($p.LogFilePath)) { $p.LogFilePath } else { Join-Path $logDir "${cleanName}_${startTimeSafe}_${runTag}.txt" }
+    $csvLogPath = if ($appendResumeLogs -and $p.CsvLogPath -and [System.IO.File]::Exists($p.CsvLogPath)) { $p.CsvLogPath } else { Join-Path $logDir "${cleanName}_${startTimeSafe}_${runTag}_events.csv" }
     $htmlLogPath = Join-Path $logDir "${cleanName}_${startTimeSafe}_${runTag}.html"
     $failedListPath = Join-Path $Global:AppDir "failed_$($p.Id).txt"
     $runLogFile = [System.IO.Path]::GetFullPath((Join-Path $env:TEMP "transfer_run_$([guid]::NewGuid().ToString('N')).log"))
@@ -6032,8 +6130,17 @@ function Format-EtaSeconds([long]$sec) {
 }
 
 function Get-JobProgressMetrics($job) {
-    $done = $job.Copied + $job.Skipped + $job.Failed
-    $totItems = [math]::Max($job.TotalItems, [math]::Max($job.StatsTotalTransfers, ($done + $job.ActiveTransfers.Count)))
+    $inFlightCnt = if ($job.ActiveTransfers) { $job.ActiveTransfers.Count } else { 0 }
+    if ($job.StatsTotalTransfers -gt 0) {
+        $done = [math]::Max([long]$job.Copied, [long]$job.StatsTransfers)
+        $totItems = [math]::Max([long]$job.StatsTotalTransfers, ($done + $inFlightCnt))
+    } else {
+        $done = $job.Copied + $job.Skipped + $job.Failed
+        $totItems = [math]::Max($job.TotalItems, ($done + $inFlightCnt))
+    }
+    if ($job.TotalBytes -gt 0 -and $job.BytesTransferred -lt $job.TotalBytes -and $done -ge $totItems) {
+        $totItems = $done + [math]::Max(1, $inFlightCnt)
+    }
     $pct = -1
     if ($job.TotalBytes -gt 0) {
         $pct = [math]::Round(($job.BytesTransferred / $job.TotalBytes) * 100)

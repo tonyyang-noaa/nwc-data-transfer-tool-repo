@@ -8,7 +8,7 @@
 
 ## Guide Version & Compatibility
 * **Target PowerShell Script**: `data_transfer_tool.ps1`
-* **Application Version**: `v2.1.10`
+* **Application Version**: `v2.1.13`
 * **Last Updated**: December 2026
 
 > **Note on Maintenance**: This document is synchronized directly with `data_transfer_tool.ps1`. Whenever new features, settings, or authentication options are introduced in script version updates, this User Guide is updated accordingly.
@@ -268,6 +268,24 @@ Click **Custom Filters** on the left control panel to open the **Exclusion Filte
 
 ## 6. Changelog
 
+### `v2.1.13` (2026-12-02)
+- **Restored `Skipped` Checkbox in Live Details Filter Bar**:
+  - Restored the `Skipped` filter checkbox (`$ChkShowSkipped`) next to `Copied` and `Failed / Warn` in the Live Details panel so users with `Log Individual Skipped/Unchanged Files (Verbose)` enabled can toggle `SKIPPED` rows independently.
+
+### `v2.1.12` (2026-12-02)
+- **Fixed Root-Level `System Volume Information` (and `*\...`) Global Exclusion Bug**:
+  - Updated `ConvertTo-RcloneExcludePatterns` so patterns like `*\System Volume Information\`, `*\desktop.ini`, `*\thumbs.db`, and `*\Temporary Internet Files\` emit both root-level (`/System Volume Information/**`) and nested (`**/System Volume Information/**`) Rclone rules—eliminating root-drive `Access is denied` IO errors and Mirror-mode 5x retry loops (`not deleting files as there were IO errors`).
+- **Restored Full Raw Console Transfer Log After Completion**:
+  - Added fast `<5ms` `Get-LogFileTailFast` (`FileStream.Seek` from EOF) so clicking a completed/aborted profile displays the last 300 lines of the actual `.txt` transfer log (including `[COPIED]`, `[FAILED]`, `[STATS]`, and the final summary) instead of only the 12-line summary.
+- **Unified Resume Event Logs With Timestamped HTML History Snapshots**:
+  - Resumed runs now append to the existing `_events.csv` and `.txt` log (so Live Details and the latest HTML report show all copied files across resumes together) while still saving a fresh timestamped `.html` snapshot into the **Report History** dropdown.
+
+### `v2.1.11` (2026-12-01)
+- **Fixed Stalled Live Transfer Status & Premature `N of N` Item Count During Large-File Transfers**:
+  - Updated `Get-JobProgressMetrics` so `Item(s)` tracks Rclone's `stats.transfers of stats.totalTransfers` and never reports `N of N` while `BytesTransferred < TotalBytes` (preventing directory-open failures from inflating the completed count past remaining in-flight transfers).
+  - Preserved peak `StatsChecks` (`Skipped/Unchanged`) across Rclone retry attempts (`--retries 5`) so the unchanged counter never resets to `0` mid-job, and expanded the `ConvertFrom-Json` `catch` fallback to extract `bytes`, `totalBytes`, `transfers`, `totalTransfers`, `eta`, and `checks`.
+  - Added an always-visible `LIVE | TRANSFERRING` fallback banner and row in `Refresh-DetailsGrid` whenever a running job has active throughput or remaining bytes even if Rclone's `stats.transferring` array is momentarily empty.
+
 ### `v2.1.10` (2026-12-01)
 - **Removed `Skipped` Checkbox from Live Details Filter Bar**:
   - Removed the redundant `Skipped` checkbox from the Live Details filter bar (since individual skipped files are not logged by default) and shifted the `Failed / Warn`, `Filter:` box, and stats bar left for extra room.
@@ -417,7 +435,7 @@ Click **Custom Filters** on the left control panel to open the **Exclusion Filte
 ## Guide Maintenance Policy
 
 This `USER_GUIDE.md` is maintained in sync with `data_transfer_tool.ps1`. Whenever a new version of the PowerShell script is released:
-1. The **Version & Compatibility** header in this guide and the version/executable references in **all markdown files** (`README.md`, `USER_GUIDE.md`, `architecture.md`, `admin-guide.md`, and `developer-guide.md`) are updated to match the latest build package version (e.g., `v2.1.10`), incrementing the patch/minor version after bug fixes.
+1. The **Version & Compatibility** header in this guide and the version/executable references in **all markdown files** (`README.md`, `USER_GUIDE.md`, `architecture.md`, `admin-guide.md`, and `developer-guide.md`) are updated to match the latest build package version (e.g., `v2.1.13`), incrementing the patch/minor version after bug fixes.
 2. A dated entry summarizing all bug fixes and enhancements is added under **Section 6. Changelog**.
 3. **Real Sanitized Screenshots Only**: Visuals in `docs/images/` must always be real screenshots of the application rendered with **example profiles and example log data** (never real profile names, internal bucket names, credentials, or production report logs).
 4. Any new configuration parameters, UI controls, CLI flags, or authentication mechanisms are added to the corresponding sections.
