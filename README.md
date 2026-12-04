@@ -1,4 +1,4 @@
-# Data Transfer Tool (`data_transfer_tool.ps1`)
+# Data Transfer Tool 
 
 > **NOAA Scientific Product Disclaimer**
 > 
