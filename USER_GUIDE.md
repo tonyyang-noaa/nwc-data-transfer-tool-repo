@@ -8,7 +8,7 @@
 
 ## Guide Version & Compatibility
 * **Target PowerShell Script**: `data_transfer_tool.ps1`
-* **Application Version**: `v2.1.13`
+* **Application Version**: `v2.1.14`
 * **Last Updated**: December 2026
 
 > **Note on Maintenance**: This document is synchronized directly with `data_transfer_tool.ps1`. Whenever new features, settings, or authentication options are introduced in script version updates, this User Guide is updated accordingly.
@@ -268,6 +268,14 @@ Click **Custom Filters** on the left control panel to open the **Exclusion Filte
 
 ## 6. Changelog
 
+### `v2.1.14` (2026-12-03)
+- **Fixed Google Drive Authentication, `My Drive` / `Shared Drive` Selection & Directory Population**:
+  - Restored `Login/Auth` button visibility when switching from GCS to Google Drive, added live token validation (`Test-TransferAuthValid "GDRIVE"`) so expired tokens (`invalid_grant`) immediately display `Token Expired` and prompt re-authentication instead of silently showing empty directories.
+  - Set the `My Drive` / `Shared Drive` selector to `DropDownList` (enabled only after valid auth) and restored Shared Drive picker visibility when editing saved Shared Drive profiles.
+- **Persisted Shared Drive IDs & Hardened All 3 Google Drive Transfer Routes**:
+  - Persisted `SrcDriveId` / `DstDriveId` on profiles with automatic lazy `rclone backend drives` lookup in `Resolve-ProfileRemotePath` so Shared Drive profiles never fall back to `My Drive` after restarting the app.
+  - Fixed `Google Drive <-> GCS` transfers under `GCS OAuth (Rclone)` (`Ensure-ProfileAdcForBridge` now accepts an active Rclone GCS token without requiring `gcloud` ADC) and added `--drive-server-side-across-configs` for fast `Google Drive <-> Google Drive` transfers.
+
 ### `v2.1.13` (2026-12-02)
 - **Restored `Skipped` Checkbox in Live Details Filter Bar**:
   - Restored the `Skipped` filter checkbox (`$ChkShowSkipped`) next to `Copied` and `Failed / Warn` in the Live Details panel so users with `Log Individual Skipped/Unchanged Files (Verbose)` enabled can toggle `SKIPPED` rows independently.
@@ -435,7 +443,7 @@ Click **Custom Filters** on the left control panel to open the **Exclusion Filte
 ## Guide Maintenance Policy
 
 This `USER_GUIDE.md` is maintained in sync with `data_transfer_tool.ps1`. Whenever a new version of the PowerShell script is released:
-1. The **Version & Compatibility** header in this guide and the version/executable references in **all markdown files** (`README.md`, `USER_GUIDE.md`, `architecture.md`, `admin-guide.md`, and `developer-guide.md`) are updated to match the latest build package version (e.g., `v2.1.13`), incrementing the patch/minor version after bug fixes.
+1. The **Version & Compatibility** header in this guide and the version/executable references in **all markdown files** (`README.md`, `USER_GUIDE.md`, `architecture.md`, `admin-guide.md`, and `developer-guide.md`) are updated to match the latest build package version (e.g., `v2.1.14`), incrementing the patch/minor version after bug fixes.
 2. A dated entry summarizing all bug fixes and enhancements is added under **Section 6. Changelog**.
 3. **Real Sanitized Screenshots Only**: Visuals in `docs/images/` must always be real screenshots of the application rendered with **example profiles and example log data** (never real profile names, internal bucket names, credentials, or production report logs).
 4. Any new configuration parameters, UI controls, CLI flags, or authentication mechanisms are added to the corresponding sections.

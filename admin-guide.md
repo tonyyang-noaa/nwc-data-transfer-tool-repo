@@ -1,4 +1,4 @@
-# Data Transfer Tool — System Administrator Guide (`v2.1.13`)
+# Data Transfer Tool — System Administrator Guide (`v2.1.14`)
 
 > **NOAA Scientific Product Disclaimer**
 >
@@ -10,7 +10,7 @@
 
 ### 1.1 Supported Environments
 * **Operating System:** Windows 10 / Windows 11 / Windows Server (64-bit).
-* **Runtime:** Windows PowerShell 5.1 (built-in) or `DataTransferTool_v2.1.13.exe` (standalone compiled STA executable, no console window).
+* **Runtime:** Windows PowerShell 5.1 (built-in) or `DataTransferTool_v2.1.14.exe` (standalone compiled STA executable, no console window).
 * **External CLI Dependencies:**
   * **`rclone.exe`** (tested with `v1.72.1`): Required for Google Drive, `Move`, `Two-Way Sync`, `Retry Failed Only`, `Service Account`, and `Force Rclone` GCS jobs.
   * **Google Cloud SDK (`gcloud.cmd`)**: Required when using `GCS OAuth (gcloud SDK)` or `gcloud storage` transfers.

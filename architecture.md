@@ -1,4 +1,4 @@
-# Data Transfer Tool — System Architecture (`v2.1.13`)
+# Data Transfer Tool — System Architecture (`v2.1.14`)
 
 > **NOAA Scientific Product Disclaimer**
 >
@@ -8,7 +8,7 @@
 
 ## 1. High-Level Architectural Overview
 
-The **Data Transfer Tool** (`data_transfer_tool.ps1`, compiled to `DataTransferTool_v2.1.13.exe`) is a single-file, event-driven **Windows Forms desktop application** and **headless CLI runner** written in PowerShell with embedded C# (`Add-Type`) runtime primitives. It orchestrates high-volume transfers across **Local Storage**, **Google Cloud Storage (GCS)**, and **Google Drive** using a dual-engine execution layer (**Rclone** and **Google Cloud SDK `gcloud storage`**).
+The **Data Transfer Tool** (`data_transfer_tool.ps1`, compiled to `DataTransferTool_v2.1.14.exe`) is a single-file, event-driven **Windows Forms desktop application** and **headless CLI runner** written in PowerShell with embedded C# (`Add-Type`) runtime primitives. It orchestrates high-volume transfers across **Local Storage**, **Google Cloud Storage (GCS)**, and **Google Drive** using a dual-engine execution layer (**Rclone** and **Google Cloud SDK `gcloud storage`**).
 
 ### Core Design Goals
 1. **Non-Blocking UI & Preemptible Job Control:** Transfers run in isolated `cmd.exe` -> `rclone.exe` / `gcloud.cmd` child process trees, monitored by a `100ms` WinForms `Timer` (`$Global:JobTimer`), keeping the GUI responsive for queue management, profile editing, and `<5ms` process-tree pause/resume.

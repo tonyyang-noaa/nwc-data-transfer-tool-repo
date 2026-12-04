@@ -1125,7 +1125,7 @@ function Save-Tasks { $Global:Tasks | ConvertTo-Json -Depth 10 | Out-File -Liter
 
 # --- 2. GUI INITIALIZATION (PROFILE MANAGER DESKTOP ARCHITECTURE v2.0.0) ---
 $Form = New-Object System.Windows.Forms.Form
-$Global:AppVersion = "2.1.13"
+$Global:AppVersion = "2.1.14"
 $Form.Text = "Data Transfer Tool v$($Global:AppVersion)"
 $ScreenArea = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
 $AppWidth = 1280; $AppHeight = if ($ScreenArea.Height -lt 850) { [math]::Max(720, $ScreenArea.Height - 50) } else { 840 }
@@ -3630,7 +3630,15 @@ function Show-ProfileEditor([string]$editId = "", [bool]$isDuplicate = $false) {
             $CmbSrcProjList.Enabled = $true; $CmbSrcBucList.Enabled = $true
         } elseif ($existing.SrcProvider -eq "GDRIVE") {
             if ($CmbSrcProjList.Items.Count -gt [int]$existing.SrcDriveType) { $CmbSrcProjList.SelectedIndex = [int]$existing.SrcDriveType }
-            if ($existing.SrcBuc) { if (-not $CmbSrcBucList.Items.Contains($existing.SrcBuc)) { [void]$CmbSrcBucList.Items.Add($existing.SrcBuc) }; $CmbSrcBucList.SelectedItem = $existing.SrcBuc }
+            $CmbSrcProjList.Enabled = $true
+            if ([int]$existing.SrcDriveType -eq 1) {
+                if ($existing.SrcBuc) {
+                    if ($existing.PSObject.Properties['SrcDriveId'] -and -not [string]::IsNullOrWhiteSpace($existing.SrcDriveId)) { $Global:DriveMap[$existing.SrcBuc] = [string]$existing.SrcDriveId }
+                    if (-not $CmbSrcBucList.Items.Contains($existing.SrcBuc)) { [void]$CmbSrcBucList.Items.Add($existing.SrcBuc) }
+                    $CmbSrcBucList.SelectedItem = $existing.SrcBuc
+                }
+                $CmbSrcBucList.Visible = $true; $CmbSrcBucList.Enabled = $true
+            }
         }
 
         $CmbDstProvider.SelectedIndex = [int]$existing.DstProvIdx; $Global:DstProvider = $existing.DstProvider; $Global:DstPath = $existing.DstPath; $Global:DstLocalPath = $existing.DstLocal
@@ -3643,7 +3651,15 @@ function Show-ProfileEditor([string]$editId = "", [bool]$isDuplicate = $false) {
             $CmbDstProjList.Enabled = $true; $CmbDstBucList.Enabled = $true
         } elseif ($existing.DstProvider -eq "GDRIVE") {
             if ($CmbDstProjList.Items.Count -gt [int]$existing.DstDriveType) { $CmbDstProjList.SelectedIndex = [int]$existing.DstDriveType }
-            if ($existing.DstBuc) { if (-not $CmbDstBucList.Items.Contains($existing.DstBuc)) { [void]$CmbDstBucList.Items.Add($existing.DstBuc) }; $CmbDstBucList.SelectedItem = $existing.DstBuc }
+            $CmbDstProjList.Enabled = $true
+            if ([int]$existing.DstDriveType -eq 1) {
+                if ($existing.DstBuc) {
+                    if ($existing.PSObject.Properties['DstDriveId'] -and -not [string]::IsNullOrWhiteSpace($existing.DstDriveId)) { $Global:DriveMap[$existing.DstBuc] = [string]$existing.DstDriveId }
+                    if (-not $CmbDstBucList.Items.Contains($existing.DstBuc)) { [void]$CmbDstBucList.Items.Add($existing.DstBuc) }
+                    $CmbDstBucList.SelectedItem = $existing.DstBuc
+                }
+                $CmbDstBucList.Visible = $true; $CmbDstBucList.Enabled = $true
+            }
         }
 
         $ChkProfIncGlobal.Checked = if ($existing.PSObject.Properties['IncludeGlobalFilters']) { [bool]$existing.IncludeGlobalFilters } else { $true }
@@ -3749,9 +3765,9 @@ function Save-ProfileFromEditor {
         Exclusions = ($excList -join "|")
         IncludedItems = $incItems
         SrcProvIdx = $CmbSrcProvider.SelectedIndex; SrcProvider = $Global:SrcProvider; SrcPath = $Global:SrcPath; SrcLocal = $Global:SrcLocalPath; SrcIsFile = $Global:SrcIsFile
-        SrcProj = if ($Global:SrcProvider -in @("GCS","GDRIVE")) { if ($CmbSrcProjList.SelectedItem) { [string]$CmbSrcProjList.SelectedItem } else { [string]$CmbSrcProjList.Text.Trim() } } else { "" }; SrcBuc = if ($Global:SrcProvider -in @("GCS","GDRIVE")) { [string]$CmbSrcBucList.Text.Trim() } else { "" }; SrcDriveType = $CmbSrcProjList.SelectedIndex
+        SrcProj = if ($Global:SrcProvider -in @("GCS","GDRIVE")) { if ($CmbSrcProjList.SelectedItem) { [string]$CmbSrcProjList.SelectedItem } else { [string]$CmbSrcProjList.Text.Trim() } } else { "" }; SrcBuc = if ($Global:SrcProvider -in @("GCS","GDRIVE")) { [string]$CmbSrcBucList.Text.Trim() } else { "" }; SrcDriveType = $CmbSrcProjList.SelectedIndex; SrcDriveId = if ($Global:SrcProvider -eq "GDRIVE" -and $CmbSrcProjList.SelectedIndex -eq 1 -and $Global:DriveMap.ContainsKey($CmbSrcBucList.Text.Trim())) { [string]$Global:DriveMap[$CmbSrcBucList.Text.Trim()] } elseif ($existing -and $existing.PSObject.Properties['SrcDriveId'] -and $existing.SrcBuc -eq $CmbSrcBucList.Text.Trim()) { [string]$existing.SrcDriveId } else { "" }
         DstProvIdx = $CmbDstProvider.SelectedIndex; DstProvider = $Global:DstProvider; DstPath = $Global:DstPath; DstLocal = $Global:DstLocalPath
-        DstProj = if ($Global:DstProvider -in @("GCS","GDRIVE")) { if ($CmbDstProjList.SelectedItem) { [string]$CmbDstProjList.SelectedItem } else { [string]$CmbDstProjList.Text.Trim() } } else { "" }; DstBuc = if ($Global:DstProvider -in @("GCS","GDRIVE")) { [string]$CmbDstBucList.Text.Trim() } else { "" }; DstDriveType = $CmbDstProjList.SelectedIndex
+        DstProj = if ($Global:DstProvider -in @("GCS","GDRIVE")) { if ($CmbDstProjList.SelectedItem) { [string]$CmbDstProjList.SelectedItem } else { [string]$CmbDstProjList.Text.Trim() } } else { "" }; DstBuc = if ($Global:DstProvider -in @("GCS","GDRIVE")) { [string]$CmbDstBucList.Text.Trim() } else { "" }; DstDriveType = $CmbDstProjList.SelectedIndex; DstDriveId = if ($Global:DstProvider -eq "GDRIVE" -and $CmbDstProjList.SelectedIndex -eq 1 -and $Global:DriveMap.ContainsKey($CmbDstBucList.Text.Trim())) { [string]$Global:DriveMap[$CmbDstBucList.Text.Trim()] } elseif ($existing -and $existing.PSObject.Properties['DstDriveId'] -and $existing.DstBuc -eq $CmbDstBucList.Text.Trim()) { [string]$existing.DstDriveId } else { "" }
         LogData = if ($existing) { $existing.LogData } else { "" }
         StartDate = if ($existing) { $existing.StartDate } else { "" }
         LastResumedDate = if ($existing) { $existing.LastResumedDate } else { "" }
@@ -4543,12 +4559,14 @@ function Handle-ProviderChange([bool]$IsSrc) {
     }
 
     if ($Prov -eq "GCS") { 
+        $CmbProj.DropDownStyle = "DropDown"
         $CmbProj.Items.Clear(); [void]$CmbProj.Items.Add("Project"); $CmbProj.SelectedIndex=0; $CmbProj.Enabled=$false 
     } elseif ($Prov -eq "GDRIVE") { 
-        $CmbProj.Items.Clear(); [void]$CmbProj.Items.AddRange(@("My Drive", "Shared Drive"))
+        $CmbProj.DropDownStyle = "DropDownList"
+        $CmbProj.Items.Clear(); [void]$CmbProj.Items.Add("My Drive"); [void]$CmbProj.Items.Add("Shared Drive")
         $Global:SuppressProjChange = $true
         try { $CmbProj.SelectedIndex = 0 } finally { $Global:SuppressProjChange = $false }
-        $CmbProj.Enabled=$true 
+        $CmbProj.Enabled=$false
     }
 
     if ($Prov -eq "") { 
@@ -4643,18 +4661,25 @@ function Handle-ProviderChange([bool]$IsSrc) {
             }
         }
         } elseif ($Prov -eq "GDRIVE") {
-            if (-not (Test-RcloneRemoteHasToken $Global:RemoteName)) {
-                Remove-RcloneRemoteSection $Global:RemoteName
+            $hasGDriveToken = Test-RcloneRemoteHasToken $Global:RemoteName
+            $isGDriveValid = if ($hasGDriveToken) { Test-TransferAuthValid "GDRIVE" } else { $false }
+            if (-not $hasGDriveToken -or -not $isGDriveValid) {
                 $Global:DriveMap.Clear()
-                $LblStat.Text = "Not Connected"
+                $LblStat.Text = if ($hasGDriveToken) { "Token Expired" } else { "Not Connected" }
                 $LblStat.ForeColor = if ($Global:AppSettings.IsDarkMode) { "LightCoral" } else { "Red" }
-                $BtnAuth.Enabled = $true
-                $BtnSignOut.Enabled = $false
+                $BtnAuth.Visible = $true; $BtnAuth.Enabled = $true; $BtnAuth.BringToFront()
+                $BtnSignOut.Visible = $hasGDriveToken; $BtnSignOut.Enabled = $hasGDriveToken
+                $CmbProj.Enabled = $false
+                $CmbBuc.Visible = $false; $CmbBuc.Enabled = $false
+                $Lbx.Enabled = $false
+                $LblP = if ($IsSrc) { $LblSrcPath } else { $LblDstPath }
+                $LblP.Text = if ($hasGDriveToken) { "Path: / (Google Drive token expired - click Login/Auth)" } else { "Path: / (Click Login/Auth to connect Google Drive)" }
             } else {
                 $LblStat.Text = Get-DriveAuthLabel
                 $LblStat.ForeColor = if ($Global:AppSettings.IsDarkMode) { "LightGreen" } else { "Green" }
-                $BtnSignOut.Enabled = $true
-                $BtnAuth.Enabled = $false
+                $BtnAuth.Visible = $true; $BtnAuth.Enabled = $false
+                $BtnSignOut.Visible = $true; $BtnSignOut.Enabled = $true; $BtnSignOut.BringToFront()
+                $CmbProj.Enabled = $true
                 $Lbx.Enabled = $true
                 if (-not $IsSrc -and -not $Global:LoadingHistory) {
                     $BtnDstNewF.Enabled = $true
@@ -4957,6 +4982,9 @@ function Ensure-ProfileAdcForBridge($p, [bool]$useGCloud, [bool]$isHeadless) {
             $env:GOOGLE_APPLICATION_CREDENTIALS = $Global:AppSettings.GcsServiceAccountKeyPath
             return $true
         }
+        if ($Global:AppSettings.ForceRcloneGcs -and (Test-RcloneRemoteHasToken $Global:GcsBridgeName)) {
+            return $true
+        }
         $adcPath = Join-Path $env:APPDATA "gcloud\application_default_credentials.json"
         if (-not (Test-Path -LiteralPath $adcPath)) {
             if ($isHeadless) { return $false }
@@ -4997,9 +5025,28 @@ function Resolve-ProfileRemotePath($p, [bool]$isSrc, [bool]$forGCloud) {
         return ($u -replace '(?<!:)/{2,}', '/')
     }
     if ($prov -eq "GDRIVE") {
-        if ($dType -eq 1 -and $buc -and $Global:DriveMap.ContainsKey($buc)) {
-            $u = "${Global:RemoteName},team_drive=$($Global:DriveMap[$buc]):$path"
-            return ($u -replace '(?<!:)/{2,}', '/')
+        if ($dType -eq 1 -and -not [string]::IsNullOrWhiteSpace($buc)) {
+            $tdId = ""
+            if ($isSrc -and $p.PSObject.Properties['SrcDriveId'] -and -not [string]::IsNullOrWhiteSpace($p.SrcDriveId)) {
+                $tdId = [string]$p.SrcDriveId
+            } elseif (-not $isSrc -and $p.PSObject.Properties['DstDriveId'] -and -not [string]::IsNullOrWhiteSpace($p.DstDriveId)) {
+                $tdId = [string]$p.DstDriveId
+            } elseif ($Global:DriveMap.ContainsKey($buc)) {
+                $tdId = [string]$Global:DriveMap[$buc]
+            } elseif ($Global:RcloneExe -and (Test-RcloneRemoteHasToken $Global:RemoteName)) {
+                try {
+                    $d = Execute-Cli-Json -cmdArgs "backend drives `"${Global:RemoteName}:`" --config `"$Global:TempConfig`" --contimeout 15s --timeout 30s --json" -isRclone $true
+                    if ($d) {
+                        $dArray = if ($d -is [array]) { $d } else { @($d) }
+                        foreach ($i in $dArray) { if ($i.name -and $i.id) { $Global:DriveMap[$i.name] = $i.id } }
+                        if ($Global:DriveMap.ContainsKey($buc)) { $tdId = [string]$Global:DriveMap[$buc] }
+                    }
+                } catch {}
+            }
+            if (-not [string]::IsNullOrWhiteSpace($tdId)) {
+                $u = "${Global:RemoteName},team_drive=${tdId}:$path"
+                return ($u -replace '(?<!:)/{2,}', '/')
+            }
         }
         $u = "${Global:RemoteName}:$path"
         return ($u -replace '(?<!:)/{2,}', '/')
@@ -5129,6 +5176,9 @@ function Build-ProfileCommandPlan {
     $rclonePerfFlags = @("--checkers", "$tCheckers", "--transfers", "$tThreads", "--multi-thread-streams", "$tStreams", "--buffer-size", $bufSize)
     if ($usesGDrive) {
         $rclonePerfFlags += @("--tpslimit", "$tThreads", "--drive-pacer-min-sleep", "50ms", "--drive-chunk-size", "64M")
+        if ($Profile.SrcProvider -eq "GDRIVE" -and $Profile.DstProvider -eq "GDRIVE") {
+            $rclonePerfFlags += "--drive-server-side-across-configs"
+        }
     }
     if ($Global:AppSettings.DisableHttp2) {
         $rclonePerfFlags += "--disable-http2"
