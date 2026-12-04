@@ -8,7 +8,7 @@
 
 ## Guide Version & Compatibility
 * **Target PowerShell Script**: `data_transfer_tool.ps1`
-* **Application Version**: `v2.1.14`
+* **Application Version**: `v2.1.15`
 * **Last Updated**: December 2026
 
 > **Note on Maintenance**: This document is synchronized directly with `data_transfer_tool.ps1`. Whenever new features, settings, or authentication options are introduced in script version updates, this User Guide is updated accordingly.
@@ -268,6 +268,11 @@ Click **Custom Filters** on the left control panel to open the **Exclusion Filte
 
 ## 6. Changelog
 
+### `v2.1.15` (2026-12-04)
+- **Full Support for Retrying Failed Directories & Failed Files (`Retry Failed Files Only`)**:
+  - Refactored `TransferEventStore` (`AddEvent` + new `ExportFailedTargets`) to record and extract **both** failed files and failed directories (e.g., previously inaccessible folders after permissions are granted) from `failed_<id>.txt` and `_events.csv`.
+  - Updated `Build-ProfileCommandPlan` and `Start-ProfileJob` so failed files retry via `--files-from-raw --no-traverse`, while each failed directory automatically retries via a targeted `rclone copy "<src>/<dir>" "<dst>/<dir>"` command (preserving exclusion filters and propagating the final exit code) without re-scanning the entire share.
+
 ### `v2.1.14` (2026-12-03)
 - **Fixed Google Drive Authentication, `My Drive` / `Shared Drive` Selection & Directory Population**:
   - Restored `Login/Auth` button visibility when switching from GCS to Google Drive, added live token validation (`Test-TransferAuthValid "GDRIVE"`) so expired tokens (`invalid_grant`) immediately display `Token Expired` and prompt re-authentication instead of silently showing empty directories.
@@ -443,7 +448,7 @@ Click **Custom Filters** on the left control panel to open the **Exclusion Filte
 ## Guide Maintenance Policy
 
 This `USER_GUIDE.md` is maintained in sync with `data_transfer_tool.ps1`. Whenever a new version of the PowerShell script is released:
-1. The **Version & Compatibility** header in this guide and the version/executable references in **all markdown files** (`README.md`, `USER_GUIDE.md`, `architecture.md`, `admin-guide.md`, and `developer-guide.md`) are updated to match the latest build package version (e.g., `v2.1.14`), incrementing the patch/minor version after bug fixes.
+1. The **Version & Compatibility** header in this guide and the version/executable references in **all markdown files** (`README.md`, `USER_GUIDE.md`, `architecture.md`, `admin-guide.md`, and `developer-guide.md`) are updated to match the latest build package version (e.g., `v2.1.15`), incrementing the patch/minor version after bug fixes.
 2. A dated entry summarizing all bug fixes and enhancements is added under **Section 6. Changelog**.
 3. **Real Sanitized Screenshots Only**: Visuals in `docs/images/` must always be real screenshots of the application rendered with **example profiles and example log data** (never real profile names, internal bucket names, credentials, or production report logs).
 4. Any new configuration parameters, UI controls, CLI flags, or authentication mechanisms are added to the corresponding sections.

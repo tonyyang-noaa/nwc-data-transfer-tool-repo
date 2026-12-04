@@ -156,9 +156,10 @@ namespace DataTransferTool {
             } else if (ev.Status == "FAILED") {
                 FailedCount++;
                 if (_failures.Count < _maxFailures) _failures.Add(ev);
-                if (!string.IsNullOrEmpty(relPathForRetry) && !IsDirectoryFailureReason(ev.Reason) && _failedPathSet.Count < _maxFailedPaths) {
-                    if (_failedPathSet.Add(relPathForRetry) && _failedPathWriter != null) {
-                        _failedPathWriter.WriteLine(relPathForRetry);
+                if (!string.IsNullOrEmpty(relPathForRetry) && _failedPathSet.Count < _maxFailedPaths) {
+                    string entryKey = IsDirectoryFailureReason(ev.Reason) ? ("DIR:" + relPathForRetry) : relPathForRetry;
+                    if (_failedPathSet.Add(entryKey) && _failedPathWriter != null) {
+                        _failedPathWriter.WriteLine(entryKey);
                     }
                 }
             } else if (ev.Status == "WARNING") {
@@ -550,6 +551,87 @@ namespace DataTransferTool {
                 for (int i = 0; i < list.Count; i++) sw.WriteLine(list[i]);
             }
             return list.Count;
+        }
+
+        public static int ExportFailedTargets(string failedListPath, string csvPath, string outFilesPath, string outDirsPath, string localSrcRoot, out int dirCount) {
+            dirCount = 0;
+            var fileSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var dirSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var files = new List<string>();
+            var dirs = new List<string>();
+
+            if (!string.IsNullOrEmpty(failedListPath) && File.Exists(failedListPath)) {
+                try {
+                    using (var fs = new FileStream(failedListPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                    using (var sr = new StreamReader(fs, Encoding.UTF8)) {
+                        string line;
+                        while ((line = sr.ReadLine()) != null) {
+                            string raw = (line ?? "").Trim();
+                            bool explicitDir = false;
+                            if (raw.StartsWith("DIR:", StringComparison.OrdinalIgnoreCase)) {
+                                explicitDir = true;
+                                raw = raw.Substring(4).Trim();
+                            }
+                            if (IsSentinelTarget(raw)) continue;
+                            raw = raw.Replace('\\', '/').Trim('/');
+                            if (raw.Length == 0) continue;
+                            if (explicitDir || IsLocalDirectoryTarget(localSrcRoot, raw)) {
+                                if (dirSet.Add(raw)) dirs.Add(raw);
+                            } else {
+                                if (fileSet.Add(raw)) files.Add(raw);
+                            }
+                        }
+                    }
+                } catch {}
+            }
+
+            if (!string.IsNullOrEmpty(csvPath) && File.Exists(csvPath)) {
+                try {
+                    using (var fs = new FileStream(csvPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                    using (var sr = new StreamReader(fs, Encoding.UTF8, true, 65536)) {
+                        sr.ReadLine(); // skip header
+                        string line;
+                        while ((line = sr.ReadLine()) != null) {
+                            if (line.Length == 0 || line.IndexOf(",FAILED,", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                            string[] cols = ParseCsvLine(line);
+                            if (cols.Length < 3 || !string.Equals(cols[1], "FAILED", StringComparison.OrdinalIgnoreCase)) continue;
+                            string fRel = (cols[2] ?? "").Trim();
+                            string reason = cols.Length >= 7 ? (cols[6] ?? "") : "";
+                            if (IsSentinelTarget(fRel)) continue;
+                            fRel = fRel.Replace('\\', '/').Trim('/');
+                            if (fRel.Length == 0) continue;
+                            if (IsDirectoryFailureReason(reason) || IsLocalDirectoryTarget(localSrcRoot, fRel)) {
+                                if (dirSet.Add(fRel)) dirs.Add(fRel);
+                                fileSet.Remove(fRel);
+                            } else if (!dirSet.Contains(fRel)) {
+                                if (fileSet.Add(fRel)) files.Add(fRel);
+                            }
+                        }
+                    }
+                } catch {}
+            }
+
+            // Ensure no directory path accidentally remains in the files list
+            if (dirSet.Count > 0 && files.Count > 0) {
+                var cleanFiles = new List<string>(files.Count);
+                for (int i = 0; i < files.Count; i++) {
+                    if (!dirSet.Contains(files[i])) cleanFiles.Add(files[i]);
+                }
+                files = cleanFiles;
+            }
+
+            if (files.Count > 0 && !string.IsNullOrEmpty(outFilesPath)) {
+                using (var sw = new StreamWriter(outFilesPath, false, new UTF8Encoding(false))) {
+                    for (int i = 0; i < files.Count; i++) sw.WriteLine(files[i]);
+                }
+            }
+            if (dirs.Count > 0 && !string.IsNullOrEmpty(outDirsPath)) {
+                using (var sw = new StreamWriter(outDirsPath, false, new UTF8Encoding(false))) {
+                    for (int i = 0; i < dirs.Count; i++) sw.WriteLine(dirs[i]);
+                }
+            }
+            dirCount = dirs.Count;
+            return files.Count;
         }
 
         public static string FormatBytes(long bytes) {
@@ -1125,7 +1207,7 @@ function Save-Tasks { $Global:Tasks | ConvertTo-Json -Depth 10 | Out-File -Liter
 
 # --- 2. GUI INITIALIZATION (PROFILE MANAGER DESKTOP ARCHITECTURE v2.0.0) ---
 $Form = New-Object System.Windows.Forms.Form
-$Global:AppVersion = "2.1.14"
+$Global:AppVersion = "2.1.15"
 $Form.Text = "Data Transfer Tool v$($Global:AppVersion)"
 $ScreenArea = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
 $AppWidth = 1280; $AppHeight = if ($ScreenArea.Height -lt 850) { [math]::Max(720, $ScreenArea.Height - 50) } else { 840 }
@@ -5140,12 +5222,14 @@ function Build-ProfileCommandPlan {
         $Profile,
         [bool]$DryRun = $false,
         [string]$RetryFailedFile = "",
+        [string[]]$RetryFailedDirs = @(),
         [string]$RunLogFile = "",
         [bool]$IsResumeRun = $false
     )
     [void](Ensure-ProfileSchema $Profile)
     $syncMode = $Profile.SyncMode
-    $forceRclone = ($Global:AppSettings.ForceRcloneGcs -or $Profile.EnginePreference -eq "ForceRclone" -or $syncMode -in @("Move", "TwoWaySync") -or (-not [string]::IsNullOrWhiteSpace($RetryFailedFile)))
+    $hasRetryDirs = ($RetryFailedDirs -and $RetryFailedDirs.Count -gt 0)
+    $forceRclone = ($Global:AppSettings.ForceRcloneGcs -or $Profile.EnginePreference -eq "ForceRclone" -or $syncMode -in @("Move", "TwoWaySync") -or (-not [string]::IsNullOrWhiteSpace($RetryFailedFile)) -or $hasRetryDirs)
     $useGCloud = (-not $forceRclone) -and ($Global:AppSettings.GcsAuthType -ne "ServiceAccount") -and (
         ($Profile.SrcProvider -eq "LOCAL" -and $Profile.DstProvider -eq "GCS") -or
         ($Profile.SrcProvider -eq "GCS" -and $Profile.DstProvider -eq "LOCAL") -or
@@ -5244,15 +5328,38 @@ function Build-ProfileCommandPlan {
     $dryFlag = if ($DryRun) { @("--dry-run") } else { @() }
     $rcRetries = if ($DryRun) { "1" } else { "5" }
 
-    if (-not [string]::IsNullOrWhiteSpace($RetryFailedFile) -and -not $useGCloud -and [System.IO.File]::Exists($RetryFailedFile)) {
-        $sSafe = if ($Profile.SrcProvider -eq "LOCAL" -and $rSrcBase.EndsWith('\')) { $rSrcBase + '\' } else { $rSrcBase }
-        $dSafe = if ($Profile.DstProvider -eq "LOCAL" -and $rDstBase.EndsWith('\')) { $rDstBase + '\' } else { $rDstBase }
-        $rc = @("copy", "`"$sSafe`"", "`"$dSafe`"", "--files-from-raw", "`"$RetryFailedFile`"", "--no-traverse", "--use-json-log", "--log-level", $rLogLevel, "--stats", "3s", "--partial-suffix", ".dtt-partial", "--config", "`"$Global:TempConfig`"", "--retries", $rcRetries, "--retries-sleep", "15s", "--low-level-retries", "10", "--contimeout", "30s") + $rclonePerfFlags + $dryFlag
-        if ($gcsProj -and $gcsProj -match "^\d+$") { $rc += "--gcs-project-number=`"$gcsProj`"" }
-        if ($Profile.SrcProvider -eq "GCS" -or $Profile.DstProvider -eq "GCS") { $rc += @("--gcs-bucket-policy-only", "--gcs-no-check-bucket") }
-        $rcLine = "`"$Global:RcloneExe`" " + ($rc -join ' ')
-        [void]$cmdPreviewList.Add(($rcLine -replace '--config "[^"]+"', '--config "<hidden>"'))
-        $batContent += "$rcLine >> `"$RunLogFile`" 2>&1`r`n"
+    if ((-not [string]::IsNullOrWhiteSpace($RetryFailedFile) -or $hasRetryDirs) -and -not $useGCloud) {
+        $batContent += "set LAST_ERR=0`r`n"
+        if (-not [string]::IsNullOrWhiteSpace($RetryFailedFile) -and [System.IO.File]::Exists($RetryFailedFile) -and ((New-Object System.IO.FileInfo($RetryFailedFile)).Length -gt 0)) {
+            $sSafe = if ($Profile.SrcProvider -eq "LOCAL" -and $rSrcBase.EndsWith('\')) { $rSrcBase + '\' } else { $rSrcBase }
+            $dSafe = if ($Profile.DstProvider -eq "LOCAL" -and $rDstBase.EndsWith('\')) { $rDstBase + '\' } else { $rDstBase }
+            $rc = @("copy", "`"$sSafe`"", "`"$dSafe`"", "--files-from-raw", "`"$RetryFailedFile`"", "--no-traverse", "--use-json-log", "--log-level", $rLogLevel, "--stats", "3s", "--partial-suffix", ".dtt-partial", "--config", "`"$Global:TempConfig`"", "--retries", $rcRetries, "--retries-sleep", "15s", "--low-level-retries", "10", "--contimeout", "30s") + $rclonePerfFlags + $dryFlag
+            if ($gcsProj -and $gcsProj -match "^\d+$") { $rc += "--gcs-project-number=`"$gcsProj`"" }
+            if ($Profile.SrcProvider -eq "GCS" -or $Profile.DstProvider -eq "GCS") { $rc += @("--gcs-bucket-policy-only", "--gcs-no-check-bucket") }
+            $rcLine = "`"$Global:RcloneExe`" " + ($rc -join ' ')
+            [void]$cmdPreviewList.Add(($rcLine -replace '--config "[^"]+"', '--config "<hidden>"'))
+            $batContent += "$rcLine >> `"$RunLogFile`" 2>&1`r`n"
+            $batContent += "if errorlevel 1 set LAST_ERR=!errorlevel!`r`n"
+        }
+        if ($hasRetryDirs) {
+            foreach ($rDir in $RetryFailedDirs) {
+                $dRel = ($rDir.Trim() -replace '\\', '/').Trim('/')
+                if ([string]::IsNullOrWhiteSpace($dRel)) { continue }
+                $sSub = if ($Profile.SrcProvider -eq "LOCAL") { Join-Path $rSrcBase ($dRel -replace '/', '\') } else { ("$rSrcBase/$dRel" -replace '(?<!:)/{2,}', '/') }
+                $dSub = if ($Profile.DstProvider -eq "LOCAL") { Join-Path $rDstBase ($dRel -replace '/', '\') } else { ("$rDstBase/$dRel" -replace '(?<!:)/{2,}', '/') }
+                $sSubSafe = if ($Profile.SrcProvider -eq "LOCAL" -and $sSub.EndsWith('\')) { $sSub + '\' } else { $sSub }
+                $dSubSafe = if ($Profile.DstProvider -eq "LOCAL" -and $dSub.EndsWith('\')) { $dSub + '\' } else { $dSub }
+                $rcD = @("copy", "`"$sSubSafe`"", "`"$dSubSafe`"", "--use-json-log", "--log-level", $rLogLevel, "--stats", "3s", "--partial-suffix", ".dtt-partial", "--config", "`"$Global:TempConfig`"", "--retries", $rcRetries, "--retries-sleep", "15s", "--low-level-retries", "10", "--contimeout", "30s") + $rclonePerfFlags + $dryFlag
+                if ($gcsProj -and $gcsProj -match "^\d+$") { $rcD += "--gcs-project-number=`"$gcsProj`"" }
+                if ($Profile.SrcProvider -eq "GCS" -or $Profile.DstProvider -eq "GCS") { $rcD += @("--gcs-bucket-policy-only", "--gcs-no-check-bucket") }
+                if ($excludeFile) { $rcD += @("--exclude-from", "`"$excludeFile`"", "--ignore-case") }
+                $rcDLine = "`"$Global:RcloneExe`" " + ($rcD -join ' ')
+                [void]$cmdPreviewList.Add(($rcDLine -replace '--config "[^"]+"', '--config "<hidden>"'))
+                $batContent += "$rcDLine >> `"$RunLogFile`" 2>&1`r`n"
+                $batContent += "if errorlevel 1 set LAST_ERR=!errorlevel!`r`n"
+            }
+        }
+        $batContent += "exit /b !LAST_ERR!`r`n"
     } elseif ($syncMode -eq "TwoWaySync") {
         $sSafe = if ($Profile.SrcProvider -eq "LOCAL" -and $rSrcBase.EndsWith('\')) { $rSrcBase + '\' } else { $rSrcBase }
         $dSafe = if ($Profile.DstProvider -eq "LOCAL" -and $rDstBase.EndsWith('\')) { $rDstBase + '\' } else { $rDstBase }
@@ -5629,36 +5736,27 @@ function Start-ProfileJob([string]$profileId, [bool]$retryFailedOnly = $false, [
 
     $isResumeRun = ($p.Status -in @("Active", "Error", "Aborted", "Auth Expired", "Resuming", "Paused"))
     $retryTempFile = ""
-    [int]$skippedRetryDirs = 0
+    $retryDirsTempFile = ""
+    [string[]]$retryDirsList = @()
+    [int]$retriedDirCount = 0
     [int]$retriedFileCount = 0
     if ($retryFailedOnly) {
         $retryTempFile = [System.IO.Path]::GetFullPath((Join-Path $env:TEMP "retry_failed_$([guid]::NewGuid().ToString('N')).txt"))
-        $localSrcRoot = if ($p.SrcType -eq "Local" -and -not [string]::IsNullOrWhiteSpace($p.SrcPath)) { $p.SrcPath } else { "" }
-        $copiedRetry = $false
-        if ($p.FailedListPath -and [System.IO.File]::Exists($p.FailedListPath) -and ((New-Object System.IO.FileInfo($p.FailedListPath)).Length -gt 0)) {
-            try {
-                [int]$sd1 = 0
-                $retriedFileCount = [DataTransferTool.TransferEventStore]::FilterFailedListFile($p.FailedListPath, $retryTempFile, $localSrcRoot, [ref]$sd1)
-                $skippedRetryDirs += $sd1
-                if ($retriedFileCount -gt 0) { $copiedRetry = $true }
-            } catch {}
+        $retryDirsTempFile = [System.IO.Path]::GetFullPath((Join-Path $env:TEMP "retry_dirs_$([guid]::NewGuid().ToString('N')).txt"))
+        $localSrcRoot = if ($p.SrcProvider -eq "LOCAL" -and -not [string]::IsNullOrWhiteSpace($p.SrcLocal)) { $p.SrcLocal } else { "" }
+        try {
+            $retriedFileCount = [DataTransferTool.TransferEventStore]::ExportFailedTargets($p.FailedListPath, $p.CsvLogPath, $retryTempFile, $retryDirsTempFile, $localSrcRoot, [ref]$retriedDirCount)
+        } catch {}
+        if ($retriedDirCount -gt 0 -and [System.IO.File]::Exists($retryDirsTempFile)) {
+            try { $retryDirsList = @([System.IO.File]::ReadAllLines($retryDirsTempFile) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) } catch { $retryDirsList = @() }
         }
-        if (-not $copiedRetry -and $p.CsvLogPath -and [System.IO.File]::Exists($p.CsvLogPath)) {
-            try {
-                [int]$sd2 = 0
-                $retriedFileCount = [DataTransferTool.TransferEventStore]::ExportFailedPathsFromCsv($p.CsvLogPath, $retryTempFile, $localSrcRoot, [ref]$sd2)
-                if ($sd2 -gt $skippedRetryDirs) { $skippedRetryDirs = $sd2 }
-                if ($retriedFileCount -gt 0) { $copiedRetry = $true }
-            } catch {}
-        }
-        if (-not $copiedRetry) {
+        try { if ($retryDirsTempFile -and [System.IO.File]::Exists($retryDirsTempFile)) { [System.IO.File]::Delete($retryDirsTempFile) } } catch {}
+        if ($retriedFileCount -le 0) {
+            try { if ($retryTempFile -and [System.IO.File]::Exists($retryTempFile)) { [System.IO.File]::Delete($retryTempFile) } } catch {}
             $retryTempFile = ""
-            $noRetryMsg = if ($skippedRetryDirs -gt 0) {
-                "All $skippedRetryDirs recorded failure(s) for '$($p.Name)' were inaccessible directories (which Rclone --files-from-raw cannot retry as files). Please check folder permissions and use Resume / Run instead."
-            } else {
-                "No retryable failed file paths were found for profile '$($p.Name)'."
-            }
-            if (-not $isHeadless) { [System.Windows.Forms.MessageBox]::Show($noRetryMsg, "No Failed Files", "OK", "Information") | Out-Null }
+        }
+        if ($retriedFileCount -le 0 -and $retryDirsList.Count -le 0) {
+            if (-not $isHeadless) { [System.Windows.Forms.MessageBox]::Show("No retryable failed files or directories were found for profile '$($p.Name)'.", "No Failed Files", "OK", "Information") | Out-Null }
             return $null
         }
     }
@@ -5678,7 +5776,7 @@ function Start-ProfileJob([string]$profileId, [bool]$retryFailedOnly = $false, [
     $runLogFile = [System.IO.Path]::GetFullPath((Join-Path $env:TEMP "transfer_run_$([guid]::NewGuid().ToString('N')).log"))
     try { [System.IO.File]::WriteAllText($runLogFile, "", (New-Object System.Text.UTF8Encoding $false)) } catch {}
 
-    $plan = Build-ProfileCommandPlan -Profile $p -DryRun $false -RetryFailedFile $retryTempFile -RunLogFile $runLogFile -IsResumeRun $isResumeRun
+    $plan = Build-ProfileCommandPlan -Profile $p -DryRun $false -RetryFailedFile $retryTempFile -RetryFailedDirs $retryDirsList -RunLogFile $runLogFile -IsResumeRun $isResumeRun
     $curEngineTag = if ($plan.UseGCloud) { "gcloud" } else { "Rclone" }
     if ($p.SyncMode -eq "Mirror" -and -not $isHeadless -and -not $bypassInteractivePrompts -and -not [string]::IsNullOrWhiteSpace($p.LastEngineUsed) -and $p.LastEngineUsed -ne $curEngineTag) {
         $engAns = [System.Windows.Forms.MessageBox]::Show(
@@ -5700,10 +5798,9 @@ function Start-ProfileJob([string]$profileId, [bool]$retryFailedOnly = $false, [
 
     $store = New-Object DataTransferTool.TransferEventStore(2500, 10000)
     $store.OpenStreams($csvLogPath, $logPath, $failedListPath, ($isResumeRun -and (-not $retryFailedOnly)))
-    if ($retryFailedOnly -and $skippedRetryDirs -gt 0) {
-        $dirSkipMsg = "Skipped $skippedRetryDirs inaccessible/directory path(s) that --files-from-raw cannot retry as files; retrying $retriedFileCount failed file(s)."
-        $store.AddEvent((Get-Date -Format "HH:mm:ss"), "WARNING", "(Retry Filter)", 0, "", $dirSkipMsg, $null)
-        $store.WriteRawLine("[WARN] $dirSkipMsg")
+    if ($retryFailedOnly -and $retryDirsList.Count -gt 0) {
+        $retrySummaryMsg = "Retrying $retriedFileCount failed file(s) and $($retryDirsList.Count) failed directory(s)..."
+        $store.WriteRawLine("[INFO] $retrySummaryMsg")
     }
 
     $resumeCount = if ($isResumeRun) { [int]$p.ResumeCount + 1 } else { 0 }
