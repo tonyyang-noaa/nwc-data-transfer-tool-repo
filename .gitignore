@@ -88,6 +88,7 @@ architecture.md
 jmeter-results/
 *.jmx.bak
 test-tokens.txt
+codesign.pfx
 
 # Any files containing "secret" or "credential" in the name
 *secret*
