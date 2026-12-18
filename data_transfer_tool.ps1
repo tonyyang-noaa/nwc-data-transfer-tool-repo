@@ -4025,14 +4025,21 @@ $Form.Add_Shown({
 })
 
 $Form.Add_Resize({
-    if ($Form.WindowState -eq [System.Windows.Forms.FormWindowState]::Minimized -and $Global:AppSettings.MinimizeToTray) {
+    if ($Form.WindowState -eq [System.Windows.Forms.FormWindowState]::Minimized -and $Global:AppSettings.MinimizeToTray -and -not $Global:IsShuttingDown) {
+        $Form.ShowInTaskbar = $false
         $Form.Hide()
         try { $TrayIcon.ShowBalloonTip(2500, "Data Transfer Tool", "Running in the System Tray. Double-click the tray icon to restore.", [System.Windows.Forms.ToolTipIcon]::Info) } catch {}
     }
 })
 
-$TrayIcon.Add_DoubleClick({ $Form.Show(); $Form.WindowState = "Normal"; $Form.Activate() })
-$TrayShow.Add_Click({ $Form.Show(); $Form.WindowState = "Normal"; $Form.Activate() })
+$restoreFromTray = {
+    $Form.ShowInTaskbar = $true
+    $Form.Show()
+    $Form.WindowState = [System.Windows.Forms.FormWindowState]::Normal
+    $Form.Activate()
+}
+$TrayIcon.Add_DoubleClick($restoreFromTray)
+$TrayShow.Add_Click($restoreFromTray)
 $TrayPause.Add_Click({
     $targetId = $null
     foreach ($k in $Global:ActiveJobs.Keys) { $targetId = $k; break }
@@ -6403,12 +6410,28 @@ function Invoke-HeadlessProfileRun([string]$profileName) {
 
 $Form.Add_FormClosing({
     param($sender, $e)
-    if ($Global:AppSettings.MinimizeToTray -and -not $Global:IsShuttingDown -and $Global:ActiveJobs.Count -gt 0) {
-        $ans = [System.Windows.Forms.MessageBox]::Show("Active or paused transfers are running.`r`n`r`nClick YES to minimize to System Tray, NO to abort all transfers and exit, or CANCEL to stay open.", "Transfers In Progress", "YesNoCancel", "Question")
-        if ($ans -eq "Cancel") { $e.Cancel = $true; return }
-        if ($ans -eq "Yes") { $e.Cancel = $true; $Form.Hide(); return }
+    if (-not $Global:IsShuttingDown -and $Global:ActiveJobs.Count -gt 0) {
+        $ans = [System.Windows.Forms.MessageBox]::Show(
+            "Active or paused transfers are running.`r`n`r`nClick YES to minimize to System Tray, NO to abort all transfers and exit, or CANCEL to stay open.",
+            "Transfers In Progress",
+            [System.Windows.Forms.MessageBoxButtons]::YesNoCancel,
+            [System.Windows.Forms.MessageBoxIcon]::Question
+        )
+        if ($ans -eq [System.Windows.Forms.DialogResult]::Yes) {
+            $e.Cancel = $true
+            $Form.ShowInTaskbar = $false
+            $Form.Hide()
+            try { $TrayIcon.ShowBalloonTip(2500, "Data Transfer Tool", "Transfers are still running in the System Tray. Double-click the tray icon to restore.", [System.Windows.Forms.ToolTipIcon]::Info) } catch {}
+            return
+        }
+        if ($ans -ne [System.Windows.Forms.DialogResult]::No) {
+            $e.Cancel = $true
+            return
+        }
     }
+    $Global:IsShuttingDown = $true
     $Global:JobTimer.Stop()
+    if ($Global:CsvLoadTimer) { $Global:CsvLoadTimer.Stop() }
     Stop-StaleRcloneAuth
     foreach ($k in @($Global:ActiveJobs.Keys)) {
         $j = $Global:ActiveJobs[$k]
@@ -6431,5 +6454,5 @@ if (-not [string]::IsNullOrWhiteSpace($Global:HeadlessProfileName)) {
     exit $exitCode
 }
 
-$Form.ShowDialog() | Out-Null
+[System.Windows.Forms.Application]::Run($Form)
 }
