@@ -239,65 +239,241 @@ namespace DataTransferTool {
             sb.Append('"');
         }
 
-        public string BuildHtmlDataPayload(string csvPath, out long totalRows, out List<TransferEvent> failuresOut) {
-            totalRows = 0;
-            failuresOut = new List<TransferEvent>();
-            var sb = new StringBuilder(65536);
-            sb.Append('[');
-            bool first = true;
-
-            if (!string.IsNullOrEmpty(csvPath) && File.Exists(csvPath)) {
-                try {
-                    using (var fs = new FileStream(csvPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-                    using (var sr = new StreamReader(fs, Encoding.UTF8)) {
-                        string header = sr.ReadLine();
-                        string line;
-                        while ((line = sr.ReadLine()) != null) {
-                            if (string.IsNullOrWhiteSpace(line)) continue;
-                            string[] cols = ParseCsvLine(line);
-                            if (cols.Length < 7) continue;
-                            if (!first) sb.Append(',');
-                            first = false;
-                            sb.Append('[');
-                            AppendJsString(sb, cols[0]); sb.Append(',');
-                            AppendJsString(sb, cols[1]); sb.Append(',');
-                            AppendJsString(sb, cols[2]); sb.Append(',');
-                            AppendJsString(sb, cols[4]); sb.Append(',');
-                            AppendJsString(sb, cols[5]); sb.Append(',');
-                            AppendJsString(sb, cols[6]);
-                            sb.Append(']');
-                            totalRows++;
-                            if ((cols[1] == "FAILED" || cols[1] == "WARNING") && failuresOut.Count < 2000) {
-                                var fev = new TransferEvent { Time = cols[0], Status = cols[1], File = cols[2], SizeHuman = cols[4], Speed = cols[5], Reason = cols[6] };
-                                failuresOut.Add(fev);
-                            }
-                        }
-                    }
-                } catch { }
-            }
-
-            if (totalRows == 0 && _count > 0) {
-                for (int i = 0; i < _count; i++) {
-                    var ev = _ring[(_head + i) % _capacity];
-                    if (!first) sb.Append(',');
-                    first = false;
-                    sb.Append('[');
-                    AppendJsString(sb, ev.Time); sb.Append(',');
-                    AppendJsString(sb, ev.Status); sb.Append(',');
-                    AppendJsString(sb, ev.File); sb.Append(',');
-                    AppendJsString(sb, ev.SizeHuman); sb.Append(',');
-                    AppendJsString(sb, ev.Speed); sb.Append(',');
-                    AppendJsString(sb, ev.Reason);
-                    sb.Append(']');
-                    totalRows++;
-                    if ((ev.Status == "FAILED" || ev.Status == "WARNING") && failuresOut.Count < 2000) {
-                        failuresOut.Add(ev);
-                    }
+        private static bool HasAtLeastSixCommas(string line) {
+            int commas = 0;
+            for (int i = 0; i < line.Length; i++) {
+                if (line[i] == ',') {
+                    commas++;
+                    if (commas >= 6) return true;
                 }
             }
+            return false;
+        }
 
-            sb.Append(']');
-            return sb.ToString();
+        private static void WriteJsRow(StringBuilder rowSb, TextWriter writer, string c0, string c1, string c2, string c4, string c5, string c6, ref bool first, out int charsWritten) {
+            rowSb.Length = 0;
+            if (!first) rowSb.Append(',');
+            first = false;
+            rowSb.Append('[');
+            AppendJsString(rowSb, c0); rowSb.Append(',');
+            AppendJsString(rowSb, c1); rowSb.Append(',');
+            AppendJsString(rowSb, c2); rowSb.Append(',');
+            AppendJsString(rowSb, c4); rowSb.Append(',');
+            AppendJsString(rowSb, c5); rowSb.Append(',');
+            AppendJsString(rowSb, c6);
+            rowSb.Append(']');
+            charsWritten = rowSb.Length;
+            writer.Write(rowSb.ToString());
+        }
+
+        public class HtmlPayloadExportJob {
+            public volatile bool Done;
+            private long _scannedRows;
+            public long TotalRows;
+            public long EmbeddedRows;
+            public bool Truncated;
+            public string ReadWarning;
+            public string FatalError;
+            public List<TransferEvent> Failures;
+
+            public long ScannedRows {
+                get { return System.Threading.Interlocked.Read(ref _scannedRows); }
+            }
+
+            internal void SetScannedRows(long val) {
+                System.Threading.Interlocked.Exchange(ref _scannedRows, val);
+            }
+        }
+
+        public HtmlPayloadExportJob StartHtmlPayloadExport(
+            string csvPath,
+            string payloadTempPath,
+            int maxSampleRows,
+            int maxFailures,
+            long maxPayloadBytes) {
+            var job = new HtmlPayloadExportJob();
+            job.ReadWarning = "";
+            job.FatalError = "";
+            job.Failures = new List<TransferEvent>();
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate {
+                try {
+                    long tot, emb;
+                    bool trunc;
+                    string warn;
+                    List<TransferEvent> fails;
+                    WriteHtmlDataPayloadToFileInternal(csvPath, payloadTempPath, maxSampleRows, maxFailures, maxPayloadBytes, job, out tot, out emb, out trunc, out warn, out fails);
+                    job.TotalRows = tot;
+                    job.EmbeddedRows = emb;
+                    job.Truncated = trunc;
+                    job.ReadWarning = warn ?? "";
+                    job.Failures = fails ?? new List<TransferEvent>();
+                } catch (Exception ex) {
+                    job.FatalError = ex.Message;
+                } finally {
+                    job.Done = true;
+                }
+            });
+            return job;
+        }
+
+        public bool WriteHtmlDataPayloadToFile(
+            string csvPath,
+            string payloadTempPath,
+            int maxSampleRows,
+            int maxFailures,
+            long maxPayloadBytes,
+            out long totalRows,
+            out long embeddedRows,
+            out bool truncated,
+            out string readWarning,
+            out List<TransferEvent> failuresOut) {
+            return WriteHtmlDataPayloadToFileInternal(csvPath, payloadTempPath, maxSampleRows, maxFailures, maxPayloadBytes, null, out totalRows, out embeddedRows, out truncated, out readWarning, out failuresOut);
+        }
+
+        private bool WriteHtmlDataPayloadToFileInternal(
+            string csvPath,
+            string payloadTempPath,
+            int maxSampleRows,
+            int maxFailures,
+            long maxPayloadBytes,
+            HtmlPayloadExportJob progressJob,
+            out long totalRows,
+            out long embeddedRows,
+            out bool truncated,
+            out string readWarning,
+            out List<TransferEvent> failuresOut) {
+            totalRows = 0;
+            embeddedRows = 0;
+            truncated = false;
+            readWarning = "";
+            failuresOut = new List<TransferEvent>();
+
+            if (maxSampleRows <= 0) maxSampleRows = 25000;
+            if (maxFailures <= 0) maxFailures = 2000;
+            if (maxPayloadBytes <= 0) maxPayloadBytes = 16L * 1024L * 1024L;
+            long maxSampleBytes = (maxPayloadBytes * 3L) / 4L;
+            long maxFailureBytes = maxPayloadBytes - maxSampleBytes;
+
+            long sampleWritten = 0;
+            long sampleBytes = 0;
+            long failureBytes = 0;
+            bool first = true;
+            var rowSb = new StringBuilder(512);
+            var utf8NoBom = new UTF8Encoding(false);
+
+            using (var outFs = new FileStream(payloadTempPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
+            using (var writer = new StreamWriter(outFs, utf8NoBom, 65536)) {
+                if (!string.IsNullOrEmpty(csvPath) && File.Exists(csvPath)) {
+                    try {
+                        using (var fs = new FileStream(csvPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 65536))
+                        using (var sr = new StreamReader(fs, Encoding.UTF8, true, 65536)) {
+                            string header = sr.ReadLine();
+                            string line;
+                            while ((line = sr.ReadLine()) != null) {
+                                if (line.Length == 0 || string.IsNullOrWhiteSpace(line)) continue;
+
+                                bool sampleFull = (sampleWritten >= maxSampleRows || sampleBytes >= maxSampleBytes);
+                                if (sampleFull) {
+                                    if (!HasAtLeastSixCommas(line)) continue;
+                                    totalRows++;
+                                    if (progressJob != null && (totalRows & 8191L) == 0) progressJob.SetScannedRows(totalRows);
+                                    truncated = true;
+                                    bool maybeFail = line.IndexOf(",FAILED,", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                                     line.IndexOf(",WARNING,", StringComparison.OrdinalIgnoreCase) >= 0;
+                                    if (!maybeFail) continue;
+                                    string[] fCols = ParseCsvLine(line);
+                                    if (fCols.Length < 7) continue;
+                                    string fStatus = fCols[1];
+                                    if (fStatus == "FAILED" || fStatus == "WARNING") {
+                                        if (failuresOut.Count < maxFailures) {
+                                            failuresOut.Add(new TransferEvent { Time = fCols[0], Status = fStatus, File = fCols[2], SizeHuman = fCols[4], Speed = fCols[5], Reason = fCols[6] });
+                                        }
+                                        if (failureBytes < maxFailureBytes && embeddedRows < (maxSampleRows + maxFailures)) {
+                                            int cw;
+                                            WriteJsRow(rowSb, writer, fCols[0], fStatus, fCols[2], fCols[4], fCols[5], fCols[6], ref first, out cw);
+                                            failureBytes += cw;
+                                            embeddedRows++;
+                                        }
+                                    }
+                                    continue;
+                                }
+
+                                string[] cols = ParseCsvLine(line);
+                                if (cols.Length < 7) continue;
+                                totalRows++;
+                                if (progressJob != null && (totalRows & 8191L) == 0) progressJob.SetScannedRows(totalRows);
+                                string st = cols[1];
+                                bool isFail = (st == "FAILED" || st == "WARNING");
+                                if (isFail) {
+                                    if (failuresOut.Count < maxFailures) {
+                                        failuresOut.Add(new TransferEvent { Time = cols[0], Status = st, File = cols[2], SizeHuman = cols[4], Speed = cols[5], Reason = cols[6] });
+                                    }
+                                    if (failureBytes < maxFailureBytes) {
+                                        int cw;
+                                        WriteJsRow(rowSb, writer, cols[0], st, cols[2], cols[4], cols[5], cols[6], ref first, out cw);
+                                        failureBytes += cw;
+                                        embeddedRows++;
+                                    } else {
+                                        truncated = true;
+                                    }
+                                } else {
+                                    int cw;
+                                    WriteJsRow(rowSb, writer, cols[0], st, cols[2], cols[4], cols[5], cols[6], ref first, out cw);
+                                    sampleBytes += cw;
+                                    sampleWritten++;
+                                    embeddedRows++;
+                                }
+                            }
+                        }
+                    } catch (OutOfMemoryException) {
+                        truncated = true;
+                        readWarning = "CSV event log exceeded available memory during report scan; showing collected events and Errors/Warnings only. See the linked CSV Event Log for full details.";
+                    } catch (Exception ex) {
+                        truncated = true;
+                        readWarning = "Partial HTML report generated due to CSV read error: " + ex.Message;
+                    }
+                }
+
+                if (totalRows == 0 && _count > 0) {
+                    for (int i = 0; i < _count; i++) {
+                        var ev = _ring[(_head + i) % _capacity];
+                        totalRows++;
+                        bool isFail = (ev.Status == "FAILED" || ev.Status == "WARNING");
+                        if (isFail && failuresOut.Count < maxFailures) {
+                            failuresOut.Add(ev);
+                        }
+                        if (sampleWritten >= maxSampleRows || (sampleBytes + failureBytes) >= maxPayloadBytes) {
+                            truncated = true;
+                            if (!isFail) continue;
+                        }
+                        int cw;
+                        WriteJsRow(rowSb, writer, ev.Time, ev.Status, ev.File, ev.SizeHuman, ev.Speed, ev.Reason, ref first, out cw);
+                        if (isFail) failureBytes += cw;
+                        else { sampleBytes += cw; sampleWritten++; }
+                        embeddedRows++;
+                    }
+                }
+                if (progressJob != null) progressJob.SetScannedRows(totalRows);
+                writer.Flush();
+            }
+            return true;
+        }
+
+        public string BuildHtmlDataPayload(string csvPath, out long totalRows, out List<TransferEvent> failuresOut) {
+            long embeddedRows;
+            bool truncated;
+            string readWarning;
+            string tmpPath = Path.Combine(Path.GetTempPath(), "dtt_payload_" + Guid.NewGuid().ToString("N") + ".tmp");
+            try {
+                WriteHtmlDataPayloadToFile(csvPath, tmpPath, 25000, 2000, 16L * 1024L * 1024L, out totalRows, out embeddedRows, out truncated, out readWarning, out failuresOut);
+                return "[" + File.ReadAllText(tmpPath, Encoding.UTF8) + "]";
+            } catch {
+                totalRows = 0;
+                failuresOut = new List<TransferEvent>();
+                return "[]";
+            } finally {
+                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch {}
+            }
         }
 
         public static int AsyncRequestId = 0;
@@ -2136,33 +2312,123 @@ function Write-HtmlAuditReport {
     $histFallbackJson = Update-ProfileReportHistoryManifest -HtmlPath $HtmlPath -TaskName $TaskName -RunType $RunType -Status $Status -CopiedCount $CopiedCount -FailedCount $FailedCount
 
     [long]$totalEvents = 0
+    [long]$embeddedEvents = 0
+    [bool]$isTruncated = $false
+    [string]$readWarning = ""
     $failures = $null
-    $jsDataPayload = $evStore.BuildHtmlDataPayload($CsvPath, [ref]$totalEvents, [ref]$failures)
-    if ($null -eq $failures) { $failures = @() }
-
-    $sb = New-Object System.Text.StringBuilder 131072
-    [void]$sb.AppendLine('<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Transfer Report - ' + $eTask + '</title>')
-    [void]$sb.AppendLine('<script src="' + $enc::HtmlEncode($histJsFile) + '"></script>')
-    [void]$sb.AppendLine('<style>body{font-family:Segoe UI,Arial,sans-serif;margin:20px;background:#f4f6f9;color:#1f2937}.hdr{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:8px}.hist-wrap{display:flex;align-items:center;gap:8px;background:#fff;border:1px solid #cbd5e1;border-radius:8px;padding:6px 10px;font-size:12px}.hist-wrap select{min-width:260px;max-width:460px;font-weight:600;color:#1f2937}h1{margin:0;font-size:22px}h2{margin:18px 0 8px;font-size:16px}.badge{display:inline-block;padding:3px 10px;border-radius:12px;font-size:12px;font-weight:700;color:#fff}.ok{background:#15803d}.run{background:#2563eb}.warn{background:#d97706}.err{background:#dc2626}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin:14px 0}.card{background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:10px 14px}.card.click{cursor:pointer;transition:border-color .15s}.card.click:hover{border-color:#2563eb}.card .k{font-size:11px;color:#6b7280;text-transform:uppercase}.card .v{font-size:18px;font-weight:700;margin-top:3px}.meta{background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:12px 16px;font-size:13px;line-height:1.6}details.errbox{background:#fff;border:1px solid #fecaca;border-radius:8px;padding:8px 12px;margin:12px 0}details.errbox summary{cursor:pointer;font-weight:700;color:#b91c1c;font-size:14px;padding:4px 0}.bar{margin:12px 0 8px;display:flex;gap:10px;align-items:center;flex-wrap:wrap;background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:10px 12px}.chkgrp{display:flex;gap:10px;align-items:center;font-size:12px;font-weight:600;padding-right:8px;border-right:1px solid #e5e7eb}.chkgrp label{display:inline-flex;align-items:center;gap:4px;cursor:pointer;white-space:nowrap}.pill{border:1px solid #cbd5e1;background:#fff;padding:4px 10px;border-radius:14px;cursor:pointer;font-size:12px;font-weight:600}.pill.active{background:#1d4ed8;color:#fff;border-color:#1d4ed8}input[type=search],select{padding:5px 10px;border:1px solid #cbd5e1;border-radius:6px;font-size:12px}input[type=search]{min-width:260px}.pager{display:flex;gap:8px;align-items:center;margin:8px 0;font-size:12px;flex-wrap:wrap}.pbtn{border:1px solid #cbd5e1;background:#fff;padding:4px 10px;border-radius:5px;cursor:pointer;font-size:12px}.pbtn:disabled{opacity:.45;cursor:default}table{width:100%;border-collapse:collapse;background:#fff;border:1px solid #e5e7eb;font-size:12px}th,td{padding:7px 10px;border-bottom:1px solid #e5e7eb;text-align:left;vertical-align:top}th{background:#f8fafc;position:sticky;top:0;z-index:1}th.sort{cursor:pointer;user-select:none}th.sort:hover{background:#e2e8f0}.col-nw{white-space:nowrap;width:1%;padding-left:12px;padding-right:16px}.col-path{min-width:260px;word-break:break-word}.s-COPIED{color:#15803d;font-weight:700}.s-SKIPPED{color:#6b7280;font-weight:600}.s-FAILED{color:#dc2626;font-weight:700}.s-WARNING{color:#d97706;font-weight:700}.arr{margin-left:4px;font-size:10px;color:#1d4ed8}</style></head><body>')
-    [void]$sb.AppendLine("<div class=`"hdr`"><h1>Data Transfer Audit Report: $eTask <span class=`"badge $badgeClass`">$eStatus</span></h1><div class=`"hist-wrap`" id=`"histWrap`" style=`"display:none`"><label for=`"histSel`"><b>Report History:</b></label><select id=`"histSel`" onchange=`"if(this.value &amp;&amp; this.value!==CUR_HTML) window.location.href=this.value;`"></select></div></div>")
-    [void]$sb.AppendLine("<div class=`"meta`"><b>Generated:</b> $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') &nbsp;|&nbsp; <b>Run Type:</b> $eRunType &nbsp;|&nbsp; <b>Engine:</b> $eEngine &nbsp;|&nbsp; <b>Exit Code:</b> $ExitCode &nbsp;|&nbsp; <b>Resume Sessions:</b> $ResumeCount<br><b>Source:</b> $eSrc<br><b>Destination:</b> $eDst<br><b>Audit Files:</b> <a href=`"$csvUri`">Full CSV Event Log</a> &nbsp;|&nbsp; <a href=`"$txtUri`">Raw Text Log</a> &nbsp;|&nbsp; <b>Total Retained Events:</b> $totalEvents</div>")
-    [void]$sb.AppendLine("<div class=`"grid`"><div class=`"card`"><div class=`"k`">Duration</div><div class=`"v`">$DurationStr</div></div><div class=`"card click`" title=`"Filter Copied Only`" onclick=`"quickMode('COPIED')`"><div class=`"k`">Copied</div><div class=`"v`" style=`"color:#15803d`">$CopiedCount ($eBytes)</div></div><div class=`"card click`" title=`"Filter Skipped Only`" onclick=`"quickMode('SKIPPED')`"><div class=`"k`">Skipped</div><div class=`"v`" style=`"color:#6b7280`">$SkippedCount</div></div><div class=`"card click`" title=`"Filter Failed / Warn Only`" onclick=`"quickMode('FAILED')`"><div class=`"k`">Failed</div><div class=`"v`" style=`"color:#dc2626`">$FailedCount</div></div><div class=`"card`"><div class=`"k`">Avg Speed</div><div class=`"v`">$($enc::HtmlEncode($AvgSpeed))</div></div><div class=`"card click`" title=`"Show All Objects`" onclick=`"quickMode('ALL')`"><div class=`"k`">Source Items</div><div class=`"v`">$TotalSourceItems</div></div></div>")
-
-    if ($failures.Count -gt 0) {
-        [void]$sb.AppendLine("<details class=`"errbox`"><summary>Errors &amp; Warnings ($($failures.Count)) &mdash; Click to expand</summary><table style=`"margin-top:8px`"><thead><tr><th class=`"col-nw`">Time</th><th class=`"col-nw`">Status</th><th class=`"col-path`">File / Object</th><th class=`"col-path`">Reason</th></tr></thead><tbody>")
-        foreach ($f in $failures) {
-            [void]$sb.AppendLine("<tr><td class=`"col-nw`">$($enc::HtmlEncode($f.Time))</td><td class=`"col-nw s-$($f.Status)`">$($enc::HtmlEncode($f.Status))</td><td class=`"col-path`">$($enc::HtmlEncode($f.File))</td><td class=`"col-path`">$($enc::HtmlEncode($f.Reason))</td></tr>")
-        }
-        [void]$sb.AppendLine("</tbody></table></details>")
+    $htmlDir = [System.IO.Path]::GetDirectoryName($HtmlPath)
+    if (-not [string]::IsNullOrWhiteSpace($htmlDir) -and -not [System.IO.Directory]::Exists($htmlDir)) {
+        try { [System.IO.Directory]::CreateDirectory($htmlDir) | Out-Null } catch {}
     }
+    $guidTag = [guid]::NewGuid().ToString("N")
+    $payloadTmpPath = [System.IO.Path]::GetFullPath((Join-Path $env:TEMP "dtt_html_data_${guidTag}.tmp"))
+    $htmlTmpPath = "${HtmlPath}.${guidTag}.tmp"
+    $utf8NoBom = New-Object System.Text.UTF8Encoding $false
+    $writer = $null
+    $uiPump = ($null -ne $Form -and $Form.IsHandleCreated -and (-not $Form.IsDisposed))
+    $prevStatusText = if ($uiPump -and $null -ne $LblStatusRight) { $LblStatusRight.Text } else { $null }
+    try {
+        $expJob = $evStore.StartHtmlPayloadExport($CsvPath, $payloadTmpPath, 25000, 2000, ([long]16 * 1024 * 1024))
+        $expSw = [System.Diagnostics.Stopwatch]::StartNew()
+        $lastStatusMs = [long]-250
+        while (-not $expJob.Done) {
+            if ($uiPump) {
+                if ($null -ne $LblStatusRight -and ($expSw.ElapsedMilliseconds - $lastStatusMs) -ge 250) {
+                    $sc = $expJob.ScannedRows
+                    $LblStatusRight.Text = if ($sc -gt 0) { "Generating HTML report ($($sc.ToString('N0')) rows scanned)..." } else { "Generating HTML report..." }
+                    $lastStatusMs = $expSw.ElapsedMilliseconds
+                }
+                [System.Windows.Forms.Application]::DoEvents()
+                Start-Sleep -Milliseconds 30
+            } else {
+                Start-Sleep -Milliseconds 25
+            }
+        }
+        if (-not [string]::IsNullOrEmpty($expJob.FatalError)) {
+            throw $expJob.FatalError
+        }
+        $totalEvents = $expJob.TotalRows
+        $embeddedEvents = $expJob.EmbeddedRows
+        $isTruncated = $expJob.Truncated
+        $readWarning = $expJob.ReadWarning
+        $failures = $expJob.Failures
+        if ($null -eq $failures) { $failures = @() }
 
-    $jsCurHtml = ($curHtmlFile | ConvertTo-Json -Compress)
-    [void]$sb.AppendLine('<h2>Transfer Event Details (All Retained Objects)</h2>')
-    [void]$sb.AppendLine('<div class="bar"><div class="chkgrp"><label><input type="checkbox" id="cCop" checked onchange="syncChecks()"> Copied</label><label><input type="checkbox" id="cSkp" checked onchange="syncChecks()"> Skipped</label><label><input type="checkbox" id="cFail" checked onchange="syncChecks()"> Failed / Warn</label></div><button class="pill active" id="pillALL" onclick="quickMode(''ALL'')">All</button><button class="pill" id="pillCOPIED" onclick="quickMode(''COPIED'')">Copied Only</button><button class="pill" id="pillSKIPPED" onclick="quickMode(''SKIPPED'')">Skipped Only</button><button class="pill" id="pillFAILED" onclick="quickMode(''FAILED'')">Failed Only</button><input id="q" type="search" placeholder="Filter file path, reason, status, or time..." oninput="onQ()"><button class="pbtn" onclick="clearQ()">Clear</button><select id="ps" onchange="onPs()"><option value="250">250 / page</option><option value="500" selected>500 / page</option><option value="1000">1000 / page</option></select><span id="cnt" style="font-size:12px;color:#4b5563;font-weight:600"></span></div>')
-    [void]$sb.AppendLine('<div class="pager"><button class="pbtn" id="pFirst" onclick="go(1)">&laquo; First</button><button class="pbtn" id="pPrev" onclick="go(pg-1)">&lsaquo; Prev</button><span id="pInfo"></span><button class="pbtn" id="pNext" onclick="go(pg+1)">Next &rsaquo;</button><button class="pbtn" id="pLast" onclick="go(maxPg)">Last &raquo;</button></div>')
-    [void]$sb.AppendLine('<table id="tbl"><thead><tr><th class="col-nw sort" onclick="sortBy(0)">Time<span class="arr" id="a0"></span></th><th class="col-nw sort" onclick="sortBy(1)">Status<span class="arr" id="a1"></span></th><th class="col-path sort" onclick="sortBy(2)">File / Object<span class="arr" id="a2"></span></th><th class="col-nw sort" onclick="sortBy(3)">Size<span class="arr" id="a3"></span></th><th class="col-nw sort" onclick="sortBy(4)">Speed<span class="arr" id="a4"></span></th><th class="col-path sort" onclick="sortBy(5)">Reason<span class="arr" id="a5"></span></th></tr></thead><tbody id="tb"></tbody></table>')
-    [void]$sb.AppendLine('<script>var CUR_HTML=' + $jsCurHtml + ';var HIST_FALLBACK=' + $histFallbackJson + ';(function(){var h=(window.DTT_REPORT_HISTORY&&window.DTT_REPORT_HISTORY.length)?window.DTT_REPORT_HISTORY:HIST_FALLBACK;if(!h||!h.length)return;var sel=document.getElementById("histSel"),wrap=document.getElementById("histWrap");if(!sel||!wrap)return;var found=false;for(var i=0;i<h.length;i++){var o=document.createElement("option");o.value=h[i].file;o.textContent=h[i].label;if(h[i].file===CUR_HTML){o.selected=true;found=true;}sel.appendChild(o);}if(!found&&CUR_HTML){var o2=document.createElement("option");o2.value=CUR_HTML;o2.textContent=CUR_HTML+" (Current)";o2.selected=true;sel.insertBefore(o2,sel.firstChild);}wrap.style.display="flex";})();var DATA=' + $jsDataPayload + ';var q="",pg=1,ps=500,filt=DATA,maxPg=1,sortCol=-1,sortAsc=true;function esc(s){return String(s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");}function parseNum(s){var m=String(s||"").match(/([\d.]+)\s*(TB|GB|MB|KB|B)/i);if(!m)return -1;var v=parseFloat(m[1]),u=m[2].toUpperCase();var mult={B:1,KB:1024,MB:1048576,GB:1073741824,TB:1099511627776}[u]||1;return v*mult;}function updatePills(){var c=document.getElementById("cCop").checked,s=document.getElementById("cSkp").checked,f=document.getElementById("cFail").checked;document.querySelectorAll(".pill").forEach(function(p){p.classList.remove("active")});if(c&&s&&f)document.getElementById("pillALL").classList.add("active");else if(c&&!s&&!f)document.getElementById("pillCOPIED").classList.add("active");else if(!c&&s&&!f)document.getElementById("pillSKIPPED").classList.add("active");else if(!c&&!s&&f)document.getElementById("pillFAILED").classList.add("active");}function quickMode(m){document.getElementById("cCop").checked=(m==="ALL"||m==="COPIED");document.getElementById("cSkp").checked=(m==="ALL"||m==="SKIPPED");document.getElementById("cFail").checked=(m==="ALL"||m==="FAILED");updatePills();rebuild();}function syncChecks(){updatePills();rebuild();}function sortBy(col){if(sortCol===col)sortAsc=!sortAsc;else{sortCol=col;sortAsc=true;}for(var i=0;i<6;i++){document.getElementById("a"+i).innerHTML=(i===sortCol)?(sortAsc?"&#9650;":"&#9660;"):"";}applySort();pg=1;render();}function applySort(){if(sortCol<0)return;var c=sortCol,d=sortAsc?1:-1;filt.sort(function(a,b){if(c===3||c===4){return (parseNum(a[c])-parseNum(b[c]))*d;}var sa=String(a[c]||"").toLowerCase(),sb=String(b[c]||"").toLowerCase();return sa<sb?-d:(sa>sb?d:0);});}function rebuild(){var c=document.getElementById("cCop").checked,s=document.getElementById("cSkp").checked,f=document.getElementById("cFail").checked,ql=q.toLowerCase();filt=[];for(var i=0;i<DATA.length;i++){var r=DATA[i],st=r[1];var ok=(st==="COPIED"&&c)||(st==="SKIPPED"&&s)||((st==="FAILED"||st==="WARNING")&&f);if(!ok)continue;if(ql&&(r[2].toLowerCase().indexOf(ql)<0&&r[5].toLowerCase().indexOf(ql)<0&&r[1].toLowerCase().indexOf(ql)<0&&r[0].toLowerCase().indexOf(ql)<0))continue;filt.push(r);}applySort();pg=1;render();}function render(){maxPg=Math.max(1,Math.ceil(filt.length/ps));if(pg>maxPg)pg=maxPg;if(pg<1)pg=1;var s=(pg-1)*ps,e=Math.min(filt.length,s+ps),h=[];for(var i=s;i<e;i++){var r=filt[i];h.push("<tr><td class=\"col-nw\">"+esc(r[0])+"</td><td class=\"col-nw s-"+esc(r[1])+"\">"+esc(r[1])+"</td><td class=\"col-path\">"+esc(r[2])+"</td><td class=\"col-nw\">"+esc(r[3])+"</td><td class=\"col-nw\">"+esc(r[4])+"</td><td class=\"col-path\">"+esc(r[5])+"</td></tr>");}document.getElementById("tb").innerHTML=h.join("");document.getElementById("cnt").textContent="Showing: "+filt.length.toLocaleString()+" of "+DATA.length.toLocaleString();document.getElementById("pInfo").textContent="Page "+pg+" of "+maxPg+" (Rows "+(filt.length?(s+1):0).toLocaleString()+"-"+e.toLocaleString()+")";document.getElementById("pFirst").disabled=(pg<=1);document.getElementById("pPrev").disabled=(pg<=1);document.getElementById("pNext").disabled=(pg>=maxPg);document.getElementById("pLast").disabled=(pg>=maxPg);}function onQ(){q=document.getElementById("q").value;rebuild();}function clearQ(){document.getElementById("q").value="";q="";rebuild();}function onPs(){ps=parseInt(document.getElementById("ps").value,10)||500;pg=1;render();}function go(n){pg=n;render();window.scrollTo(0,0);}render();</script></body></html>')
-    try { [System.IO.File]::WriteAllText($HtmlPath, $sb.ToString(), (New-Object System.Text.UTF8Encoding $false)) } catch {}
+        $htmlFs = New-Object System.IO.FileStream($htmlTmpPath, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None, 65536)
+        $writer = New-Object System.IO.StreamWriter($htmlFs, $utf8NoBom, 65536)
+
+        $writer.WriteLine('<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Transfer Report - ' + $eTask + '</title>')
+        $writer.WriteLine('<script src="' + $enc::HtmlEncode($histJsFile) + '"></script>')
+        $writer.WriteLine('<style>body{font-family:Segoe UI,Arial,sans-serif;margin:20px;background:#f4f6f9;color:#1f2937}.hdr{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:8px}.hist-wrap{display:flex;align-items:center;gap:8px;background:#fff;border:1px solid #cbd5e1;border-radius:8px;padding:6px 10px;font-size:12px}.hist-wrap select{min-width:260px;max-width:460px;font-weight:600;color:#1f2937}h1{margin:0;font-size:22px}h2{margin:18px 0 8px;font-size:16px}.badge{display:inline-block;padding:3px 10px;border-radius:12px;font-size:12px;font-weight:700;color:#fff}.ok{background:#15803d}.run{background:#2563eb}.warn{background:#d97706}.err{background:#dc2626}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin:14px 0}.card{background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:10px 14px}.card.click{cursor:pointer;transition:border-color .15s}.card.click:hover{border-color:#2563eb}.card .k{font-size:11px;color:#6b7280;text-transform:uppercase}.card .v{font-size:18px;font-weight:700;margin-top:3px}.meta{background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:12px 16px;font-size:13px;line-height:1.6}.trunc{background:#fffbeb;border:1px solid #f59e0b;color:#92400e;border-radius:8px;padding:10px 14px;margin:12px 0;font-size:13px}details.errbox{background:#fff;border:1px solid #fecaca;border-radius:8px;padding:8px 12px;margin:12px 0}details.errbox summary{cursor:pointer;font-weight:700;color:#b91c1c;font-size:14px;padding:4px 0}.bar{margin:12px 0 8px;display:flex;gap:10px;align-items:center;flex-wrap:wrap;background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:10px 12px}.chkgrp{display:flex;gap:10px;align-items:center;font-size:12px;font-weight:600;padding-right:8px;border-right:1px solid #e5e7eb}.chkgrp label{display:inline-flex;align-items:center;gap:4px;cursor:pointer;white-space:nowrap}.pill{border:1px solid #cbd5e1;background:#fff;padding:4px 10px;border-radius:14px;cursor:pointer;font-size:12px;font-weight:600}.pill.active{background:#1d4ed8;color:#fff;border-color:#1d4ed8}input[type=search],select{padding:5px 10px;border:1px solid #cbd5e1;border-radius:6px;font-size:12px}input[type=search]{min-width:260px}.pager{display:flex;gap:8px;align-items:center;margin:8px 0;font-size:12px;flex-wrap:wrap}.pbtn{border:1px solid #cbd5e1;background:#fff;padding:4px 10px;border-radius:5px;cursor:pointer;font-size:12px}.pbtn:disabled{opacity:.45;cursor:default}table{width:100%;border-collapse:collapse;background:#fff;border:1px solid #e5e7eb;font-size:12px}th,td{padding:7px 10px;border-bottom:1px solid #e5e7eb;text-align:left;vertical-align:top}th{background:#f8fafc;position:sticky;top:0;z-index:1}th.sort{cursor:pointer;user-select:none}th.sort:hover{background:#e2e8f0}.col-nw{white-space:nowrap;width:1%;padding-left:12px;padding-right:16px}.col-path{min-width:260px;word-break:break-word}.s-COPIED{color:#15803d;font-weight:700}.s-SKIPPED{color:#6b7280;font-weight:600}.s-FAILED{color:#dc2626;font-weight:700}.s-WARNING{color:#d97706;font-weight:700}.arr{margin-left:4px;font-size:10px;color:#1d4ed8}</style></head><body>')
+        $writer.WriteLine("<div class=`"hdr`"><h1>Data Transfer Audit Report: $eTask <span class=`"badge $badgeClass`">$eStatus</span></h1><div class=`"hist-wrap`" id=`"histWrap`" style=`"display:none`"><label for=`"histSel`"><b>Report History:</b></label><select id=`"histSel`" onchange=`"if(this.value &amp;&amp; this.value!==CUR_HTML) window.location.href=this.value;`"></select></div></div>")
+        $writer.WriteLine("<div class=`"meta`"><b>Generated:</b> $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') &nbsp;|&nbsp; <b>Run Type:</b> $eRunType &nbsp;|&nbsp; <b>Engine:</b> $eEngine &nbsp;|&nbsp; <b>Exit Code:</b> $ExitCode &nbsp;|&nbsp; <b>Resume Sessions:</b> $ResumeCount<br><b>Source:</b> $eSrc<br><b>Destination:</b> $eDst<br><b>Audit Files:</b> <a href=`"$csvUri`">Full CSV Event Log</a> &nbsp;|&nbsp; <a href=`"$txtUri`">Raw Text Log</a> &nbsp;|&nbsp; <b>Total Retained Events:</b> $totalEvents &nbsp;|&nbsp; <b>Embedded in HTML:</b> $embeddedEvents</div>")
+        $writer.WriteLine("<div class=`"grid`"><div class=`"card`"><div class=`"k`">Duration</div><div class=`"v`">$DurationStr</div></div><div class=`"card click`" title=`"Filter Copied Only`" onclick=`"quickMode('COPIED')`"><div class=`"k`">Copied</div><div class=`"v`" style=`"color:#15803d`">$CopiedCount ($eBytes)</div></div><div class=`"card click`" title=`"Filter Skipped Only`" onclick=`"quickMode('SKIPPED')`"><div class=`"k`">Skipped</div><div class=`"v`" style=`"color:#6b7280`">$SkippedCount</div></div><div class=`"card click`" title=`"Filter Failed / Warn Only`" onclick=`"quickMode('FAILED')`"><div class=`"k`">Failed</div><div class=`"v`" style=`"color:#dc2626`">$FailedCount</div></div><div class=`"card`"><div class=`"k`">Avg Speed</div><div class=`"v`">$($enc::HtmlEncode($AvgSpeed))</div></div><div class=`"card click`" title=`"Show All Objects`" onclick=`"quickMode('ALL')`"><div class=`"k`">Source Items</div><div class=`"v`">$TotalSourceItems</div></div></div>")
+
+        if ($isTruncated -or -not [string]::IsNullOrEmpty($readWarning)) {
+            $truncMsg = if (-not [string]::IsNullOrEmpty($readWarning)) {
+                $enc::HtmlEncode($readWarning)
+            } else {
+                "Large transfer report truncated for memory &amp; browser safety: showing <b>$embeddedEvents</b> of <b>$totalEvents</b> retained events (all Errors &amp; Warnings up to 2,000 are preserved below). Open the <a href=`"$csvUri`">Full CSV Event Log</a> for complete history."
+            }
+            $writer.WriteLine("<div class=`"trunc`"><b>Notice:</b> $truncMsg</div>")
+        }
+
+        if ($failures.Count -gt 0) {
+            $writer.WriteLine("<details class=`"errbox`"><summary>Errors &amp; Warnings ($($failures.Count)) &mdash; Click to expand</summary><table style=`"margin-top:8px`"><thead><tr><th class=`"col-nw`">Time</th><th class=`"col-nw`">Status</th><th class=`"col-path`">File / Object</th><th class=`"col-path`">Reason</th></tr></thead><tbody>")
+            foreach ($f in $failures) {
+                $writer.WriteLine("<tr><td class=`"col-nw`">$($enc::HtmlEncode($f.Time))</td><td class=`"col-nw s-$($f.Status)`">$($enc::HtmlEncode($f.Status))</td><td class=`"col-path`">$($enc::HtmlEncode($f.File))</td><td class=`"col-path`">$($enc::HtmlEncode($f.Reason))</td></tr>")
+            }
+            $writer.WriteLine("</tbody></table></details>")
+        }
+
+        $jsCurHtml = ($curHtmlFile | ConvertTo-Json -Compress)
+        $detailHeading = if ($isTruncated) { "Transfer Event Details (Sampled $embeddedEvents of $totalEvents Events + Errors)" } else { "Transfer Event Details (All Retained Objects)" }
+        $writer.WriteLine("<h2>$detailHeading</h2>")
+        $writer.WriteLine('<div class="bar"><div class="chkgrp"><label><input type="checkbox" id="cCop" checked onchange="syncChecks()"> Copied</label><label><input type="checkbox" id="cSkp" checked onchange="syncChecks()"> Skipped</label><label><input type="checkbox" id="cFail" checked onchange="syncChecks()"> Failed / Warn</label></div><button class="pill active" id="pillALL" onclick="quickMode(''ALL'')">All</button><button class="pill" id="pillCOPIED" onclick="quickMode(''COPIED'')">Copied Only</button><button class="pill" id="pillSKIPPED" onclick="quickMode(''SKIPPED'')">Skipped Only</button><button class="pill" id="pillFAILED" onclick="quickMode(''FAILED'')">Failed Only</button><input id="q" type="search" placeholder="Filter file path, reason, status, or time..." oninput="onQ()"><button class="pbtn" onclick="clearQ()">Clear</button><select id="ps" onchange="onPs()"><option value="250">250 / page</option><option value="500" selected>500 / page</option><option value="1000">1000 / page</option></select><span id="cnt" style="font-size:12px;color:#4b5563;font-weight:600"></span></div>')
+        $writer.WriteLine('<div class="pager"><button class="pbtn" id="pFirst" onclick="go(1)">&laquo; First</button><button class="pbtn" id="pPrev" onclick="go(pg-1)">&lsaquo; Prev</button><span id="pInfo"></span><button class="pbtn" id="pNext" onclick="go(pg+1)">Next &rsaquo;</button><button class="pbtn" id="pLast" onclick="go(maxPg)">Last &raquo;</button></div>')
+        $writer.WriteLine('<table id="tbl"><thead><tr><th class="col-nw sort" onclick="sortBy(0)">Time<span class="arr" id="a0"></span></th><th class="col-nw sort" onclick="sortBy(1)">Status<span class="arr" id="a1"></span></th><th class="col-path sort" onclick="sortBy(2)">File / Object<span class="arr" id="a2"></span></th><th class="col-nw sort" onclick="sortBy(3)">Size<span class="arr" id="a3"></span></th><th class="col-nw sort" onclick="sortBy(4)">Speed<span class="arr" id="a4"></span></th><th class="col-path sort" onclick="sortBy(5)">Reason<span class="arr" id="a5"></span></th></tr></thead><tbody id="tb"></tbody></table>')
+        $writer.Write('<script>var CUR_HTML=' + $jsCurHtml + ';var HIST_FALLBACK=' + $histFallbackJson + ';(function(){var h=(window.DTT_REPORT_HISTORY&&window.DTT_REPORT_HISTORY.length)?window.DTT_REPORT_HISTORY:HIST_FALLBACK;if(!h||!h.length)return;var sel=document.getElementById("histSel"),wrap=document.getElementById("histWrap");if(!sel||!wrap)return;var found=false;for(var i=0;i<h.length;i++){var o=document.createElement("option");o.value=h[i].file;o.textContent=h[i].label;if(h[i].file===CUR_HTML){o.selected=true;found=true;}sel.appendChild(o);}if(!found&&CUR_HTML){var o2=document.createElement("option");o2.value=CUR_HTML;o2.textContent=CUR_HTML+" (Current)";o2.selected=true;sel.insertBefore(o2,sel.firstChild);}wrap.style.display="flex";})();var DATA=[')
+
+        if ([System.IO.File]::Exists($payloadTmpPath)) {
+            $pFs = New-Object System.IO.FileStream($payloadTmpPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read, 65536)
+            $pReader = New-Object System.IO.StreamReader($pFs, $utf8NoBom, $false, 65536)
+            try {
+                $charBuf = New-Object char[] 32768
+                while (($charsRead = $pReader.Read($charBuf, 0, $charBuf.Length)) -gt 0) {
+                    $writer.Write($charBuf, 0, $charsRead)
+                }
+            } finally {
+                $pReader.Dispose()
+                $pFs.Dispose()
+            }
+        }
+
+        $writer.WriteLine('];var q="",pg=1,ps=500,filt=DATA,maxPg=1,sortCol=-1,sortAsc=true;function esc(s){return String(s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");}function parseNum(s){var m=String(s||"").match(/([\d.]+)\s*(TB|GB|MB|KB|B)/i);if(!m)return -1;var v=parseFloat(m[1]),u=m[2].toUpperCase();var mult={B:1,KB:1024,MB:1048576,GB:1073741824,TB:1099511627776}[u]||1;return v*mult;}function updatePills(){var c=document.getElementById("cCop").checked,s=document.getElementById("cSkp").checked,f=document.getElementById("cFail").checked;document.querySelectorAll(".pill").forEach(function(p){p.classList.remove("active")});if(c&&s&&f)document.getElementById("pillALL").classList.add("active");else if(c&&!s&&!f)document.getElementById("pillCOPIED").classList.add("active");else if(!c&&s&&!f)document.getElementById("pillSKIPPED").classList.add("active");else if(!c&&!s&&f)document.getElementById("pillFAILED").classList.add("active");}function quickMode(m){document.getElementById("cCop").checked=(m==="ALL"||m==="COPIED");document.getElementById("cSkp").checked=(m==="ALL"||m==="SKIPPED");document.getElementById("cFail").checked=(m==="ALL"||m==="FAILED");updatePills();rebuild();}function syncChecks(){updatePills();rebuild();}function sortBy(col){if(sortCol===col)sortAsc=!sortAsc;else{sortCol=col;sortAsc=true;}for(var i=0;i<6;i++){document.getElementById("a"+i).innerHTML=(i===sortCol)?(sortAsc?"&#9650;":"&#9660;"):"";}applySort();pg=1;render();}function applySort(){if(sortCol<0)return;var c=sortCol,d=sortAsc?1:-1;filt.sort(function(a,b){if(c===3||c===4){return (parseNum(a[c])-parseNum(b[c]))*d;}var sa=String(a[c]||"").toLowerCase(),sb=String(b[c]||"").toLowerCase();return sa<sb?-d:(sa>sb?d:0);});}function rebuild(){var c=document.getElementById("cCop").checked,s=document.getElementById("cSkp").checked,f=document.getElementById("cFail").checked,ql=q.toLowerCase();filt=[];for(var i=0;i<DATA.length;i++){var r=DATA[i],st=r[1];var ok=(st==="COPIED"&&c)||(st==="SKIPPED"&&s)||((st==="FAILED"||st==="WARNING")&&f);if(!ok)continue;if(ql&&(r[2].toLowerCase().indexOf(ql)<0&&r[5].toLowerCase().indexOf(ql)<0&&r[1].toLowerCase().indexOf(ql)<0&&r[0].toLowerCase().indexOf(ql)<0))continue;filt.push(r);}applySort();pg=1;render();}function render(){maxPg=Math.max(1,Math.ceil(filt.length/ps));if(pg>maxPg)pg=maxPg;if(pg<1)pg=1;var s=(pg-1)*ps,e=Math.min(filt.length,s+ps),h=[];for(var i=s;i<e;i++){var r=filt[i];h.push("<tr><td class=\"col-nw\">"+esc(r[0])+"</td><td class=\"col-nw s-"+esc(r[1])+"\">"+esc(r[1])+"</td><td class=\"col-path\">"+esc(r[2])+"</td><td class=\"col-nw\">"+esc(r[3])+"</td><td class=\"col-nw\">"+esc(r[4])+"</td><td class=\"col-path\">"+esc(r[5])+"</td></tr>");}document.getElementById("tb").innerHTML=h.join("");document.getElementById("cnt").textContent="Showing: "+filt.length.toLocaleString()+" of "+DATA.length.toLocaleString();document.getElementById("pInfo").textContent="Page "+pg+" of "+maxPg+" (Rows "+(filt.length?(s+1):0).toLocaleString()+"-"+e.toLocaleString()+")";document.getElementById("pFirst").disabled=(pg<=1);document.getElementById("pPrev").disabled=(pg<=1);document.getElementById("pNext").disabled=(pg>=maxPg);document.getElementById("pLast").disabled=(pg>=maxPg);}function onQ(){q=document.getElementById("q").value;rebuild();}function clearQ(){document.getElementById("q").value="";q="";rebuild();}function onPs(){ps=parseInt(document.getElementById("ps").value,10)||500;pg=1;render();}function go(n){pg=n;render();window.scrollTo(0,0);}render();</script></body></html>')
+        $writer.Flush()
+        $writer.Dispose()
+        $writer = $null
+
+        if ([System.IO.File]::Exists($HtmlPath)) {
+            [System.IO.File]::Delete($HtmlPath)
+        }
+        [System.IO.File]::Move($htmlTmpPath, $HtmlPath)
+        if ($totalEvents -ge 50000) {
+            try {
+                [System.Runtime.GCSettings]::LargeObjectHeapCompactionMode = [System.Runtime.GCLargeObjectHeapCompactionMode]::CompactOnce
+                [System.GC]::Collect(2, [System.GCCollectionMode]::Optimized, $false)
+            } catch {}
+        }
+    } catch {
+        try { if ($writer) { $writer.Dispose(); $writer = $null } } catch {}
+        try { if ([System.IO.File]::Exists($htmlTmpPath)) { [System.IO.File]::Delete($htmlTmpPath) } } catch {}
+        throw
+    } finally {
+        if ($uiPump -and $null -ne $LblStatusRight -and $null -ne $prevStatusText) {
+            try { $LblStatusRight.Text = $prevStatusText } catch {}
+        }
+        try { if ($writer) { $writer.Dispose(); $writer = $null } } catch {}
+        try { if ([System.IO.File]::Exists($payloadTmpPath)) { [System.IO.File]::Delete($payloadTmpPath) } } catch {}
+    }
 }
 
 function Get-LogTailPreview([string]$rawLog, [int]$maxLines = 200, [string]$logFilePath = "") {
@@ -3982,6 +4248,8 @@ function Open-ProfileArtifact([string]$kind) {
     $job = if ($selId -and $Global:ActiveJobs.ContainsKey($selId)) { $Global:ActiveJobs[$selId] } else { $null }
     if ($kind -eq "HTML") {
         if ($job -and $job.HtmlLogPath) {
+            if ($Global:IsGeneratingHtmlReport) { return }
+            $Global:IsGeneratingHtmlReport = $true
             try {
                 $job.EventStore.FlushStreams()
                 $liveStatus = if ($job.IsPaused) { "Paused" } else { "Running" }
@@ -3995,7 +4263,13 @@ function Open-ProfileArtifact([string]$kind) {
                 }
                 $liveTotItems = [math]::Max($job.TotalItems, ($liveCopied + $liveSkipped + $job.Failed))
                 Write-HtmlAuditReport -HtmlPath $job.HtmlLogPath -CsvPath $job.CsvLogPath -TxtPath $job.LogPath -TaskName $p.Name -Status $liveStatus -EngineName $job.Plan.EngineLabel -SourceDesc (Format-ProfileEndpoint $p $true) -DestDesc (Format-ProfileEndpoint $p $false) -DurationStr $liveDur -AvgSpeed $job.LastSpeed -ExitCode 0 -ResumeCount $job.ResumeCount -TotalSourceItems $liveTotItems -CopiedCount $liveCopied -SkippedCount $liveSkipped -FailedCount $job.Failed -TotalBytesCopied $liveBytes -Store $job.EventStore -RunType $(if ($job.PSObject.Properties['RunType']) { $job.RunType } else { "Full Run" })
-            } catch {}
+            } catch {
+                if (-not [System.IO.File]::Exists($job.HtmlLogPath)) {
+                    [System.Windows.Forms.MessageBox]::Show("Unable to generate HTML report: $($_.Exception.Message)`r`n`r`nFull CSV Event Log: $($job.CsvLogPath)", "HTML Report Error", "OK", "Warning") | Out-Null
+                }
+            } finally {
+                $Global:IsGeneratingHtmlReport = $false
+            }
             if ([System.IO.File]::Exists($job.HtmlLogPath)) { Start-Process $job.HtmlLogPath | Out-Null; return }
         }
         $hp = if ($p -and $p.HtmlLogPath -and [System.IO.File]::Exists($p.HtmlLogPath)) { $p.HtmlLogPath } else { $null }
@@ -5957,8 +6231,12 @@ function Drain-JobLogStream($job) {
 }
 
 function Complete-ProfileJob($job) {
+    if (-not $job) { return 0 }
+    if ($job.PSObject.Properties['Completed'] -and [bool]$job.Completed) { return 0 }
+    if (-not $job.PSObject.Properties['Completing']) { $job | Add-Member -NotePropertyName Completing -NotePropertyValue $true -Force }
+    else { $job.Completing = $true }
     Drain-JobLogStream $job
-    $job.Stopwatch.Stop()
+    if ($job.Stopwatch) { $job.Stopwatch.Stop() }
 
     $exitCode = if ($job.Process) { [int]$job.Process.ExitCode } else { 0 }
     $procFailed = ($exitCode -notin @(0, 1, 9))
@@ -5973,7 +6251,7 @@ function Complete-ProfileJob($job) {
     $p = $job.Profile
     $cumCopied = [long]$p.CumulativeCopied + $job.Copied
     $cumBytes = [long]$p.CumulativeBytes + $job.EventStore.TotalBytesCopied
-    $durStr = $job.Stopwatch.Elapsed.ToString("hh\:mm\:ss")
+    $durStr = if ($job.Stopwatch) { $job.Stopwatch.Elapsed.ToString("hh\:mm\:ss") } else { "00:00:00" }
 
     $summaryLines = @(
         "================================================="
@@ -5990,15 +6268,26 @@ function Complete-ProfileJob($job) {
         "CSV Event Log:    $($job.CsvLogPath)"
         "================================================="
     )
-    foreach ($sl in $summaryLines) { Append-JobRawLine $job $sl }
-    try { [System.IO.File]::AppendAllText($job.LogPath, ("`r`n" + ($summaryLines -join "`r`n") + "`r`n"), (New-Object System.Text.UTF8Encoding $false)) } catch {}
+    $alreadySummarized = ($job.PSObject.Properties['SummaryWritten'] -and [bool]$job.SummaryWritten)
+    if (-not $alreadySummarized) {
+        if (-not $job.PSObject.Properties['SummaryWritten']) { $job | Add-Member -NotePropertyName SummaryWritten -NotePropertyValue $true -Force }
+        else { $job.SummaryWritten = $true }
+        foreach ($sl in $summaryLines) { Append-JobRawLine $job $sl }
+        try { [System.IO.File]::AppendAllText($job.LogPath, ("`r`n" + ($summaryLines -join "`r`n") + "`r`n"), (New-Object System.Text.UTF8Encoding $false)) } catch {}
+    }
 
     $effSkipped = [long]$job.Skipped
     if ($job.PSObject.Properties['StatsChecks'] -and [long]$job.StatsChecks -gt 0) {
         $chkSkp = [math]::Max([long]0, ([long]$job.StatsChecks - [long]$job.Copied - [long]$job.Failed))
         if ($chkSkp -gt $effSkipped) { $effSkipped = $chkSkp }
     }
-    Write-HtmlAuditReport -HtmlPath $job.HtmlLogPath -CsvPath $job.CsvLogPath -TxtPath $job.LogPath -TaskName $p.Name -Status $finalStatus -EngineName $job.Plan.EngineLabel -SourceDesc (Format-ProfileEndpoint $p $true) -DestDesc (Format-ProfileEndpoint $p $false) -DurationStr $durStr -AvgSpeed $job.LastSpeed -ExitCode $exitCode -ResumeCount $job.ResumeCount -TotalSourceItems ([math]::Max($job.TotalItems, ($cumCopied + $effSkipped + $job.Failed))) -CopiedCount $cumCopied -SkippedCount $effSkipped -FailedCount $job.Failed -TotalBytesCopied $cumBytes -Store $job.EventStore -RunType $(if ($job.PSObject.Properties['RunType']) { $job.RunType } else { "Full Run" })
+    try {
+        Write-HtmlAuditReport -HtmlPath $job.HtmlLogPath -CsvPath $job.CsvLogPath -TxtPath $job.LogPath -TaskName $p.Name -Status $finalStatus -EngineName $job.Plan.EngineLabel -SourceDesc (Format-ProfileEndpoint $p $true) -DestDesc (Format-ProfileEndpoint $p $false) -DurationStr $durStr -AvgSpeed $job.LastSpeed -ExitCode $exitCode -ResumeCount $job.ResumeCount -TotalSourceItems ([math]::Max($job.TotalItems, ($cumCopied + $effSkipped + $job.Failed))) -CopiedCount $cumCopied -SkippedCount $effSkipped -FailedCount $job.Failed -TotalBytesCopied $cumBytes -Store $job.EventStore -RunType $(if ($job.PSObject.Properties['RunType']) { $job.RunType } else { "Full Run" })
+    } catch {
+        $htmlWarn = "[WARN]    HTML report generation failed: $($_.Exception.Message) (Full CSV event log preserved at: $($job.CsvLogPath))"
+        try { Append-JobRawLine $job $htmlWarn } catch {}
+        try { [System.IO.File]::AppendAllText($job.LogPath, ("$htmlWarn`r`n"), (New-Object System.Text.UTF8Encoding $false)) } catch {}
+    }
 
     $p.Status = $finalStatus
     $p.LastEngineUsed = if ($job.Plan -and $job.Plan.UseGCloud) { "gcloud" } else { "Rclone" }
@@ -6009,13 +6298,15 @@ function Complete-ProfileJob($job) {
     $p.CumulativeCopied = $cumCopied
     $p.CumulativeBytes = $cumBytes
     if ($p.SyncMode -eq "TwoWaySync" -and $finalStatus -eq "Completed") { $p.BisyncInitialized = $true }
-    Save-Tasks
+    try { Save-Tasks } catch {}
 
     # Clean temp artifacts (use .NET File APIs to handle 8.3 short %TEMP% paths cleanly)
     foreach ($tf in @($job.RunLogFile, $job.Plan.BatFile, $job.Plan.ExcludeFile, $job.RetryTempFile)) {
         try { if ($tf -and [System.IO.File]::Exists($tf)) { [System.IO.File]::Delete($tf) } } catch {}
     }
-    $Global:ActiveJobs.Remove($p.Id)
+    if (-not $job.PSObject.Properties['Completed']) { $job | Add-Member -NotePropertyName Completed -NotePropertyValue $true -Force }
+    else { $job.Completed = $true }
+    try { $Global:ActiveJobs.Remove($p.Id) } catch {}
 
     if (-not $job.IsHeadless) {
         Sync-TasksToUI
@@ -6327,63 +6618,93 @@ function Get-JobProgressMetrics($job) {
 }
 
 # --- NON-BLOCKING 100ms JOB TIMER ---
+$Global:InJobTimerTick = $false
 $Global:JobTimer = New-Object System.Windows.Forms.Timer
 $Global:JobTimer.Interval = 100
 $Global:JobTimer.Add_Tick({
-    if ($Global:ActiveJobs.Count -eq 0) {
-        $Global:JobTimer.Stop()
-        return
-    }
-    $completedJobs = @()
-    $anyProgressChanged = $false
-    foreach ($pidKey in @($Global:ActiveJobs.Keys)) {
-        $job = $Global:ActiveJobs[$pidKey]
-        if (-not $job) { continue }
-        if (-not $job.IsPaused) {
-            Drain-JobLogStream $job
-            if ($job.Process -and $job.Process.HasExited) {
-                $completedJobs += $job
+    if ($Global:InJobTimerTick) { return }
+    $Global:InJobTimerTick = $true
+    try {
+        if ($Global:ActiveJobs.Count -eq 0) {
+            $Global:JobTimer.Stop()
+            return
+        }
+        $completedJobs = @()
+        $anyProgressChanged = $false
+        foreach ($pidKey in @($Global:ActiveJobs.Keys)) {
+            $job = $Global:ActiveJobs[$pidKey]
+            if (-not $job) { continue }
+            if ($job.PSObject.Properties['Completing'] -and [bool]$job.Completing) { continue }
+            if ($job.PSObject.Properties['Completed'] -and [bool]$job.Completed) {
+                try { $Global:ActiveJobs.Remove($pidKey) } catch {}
                 continue
             }
-            if ($job.UiRefreshSw.ElapsedMilliseconds -ge 500) {
-                $anyProgressChanged = $true
-                if ($Global:SelectedProfileId -eq $pidKey) {
-                    $Global:ActiveStoreRef = $job.EventStore
-                    $pm = Get-JobProgressMetrics $job
-                    if ($job.EventStore.Dirty -or $pm.IsScanning) { Refresh-DetailsGrid (-not $pm.IsScanning) }
-                    if ($pm.IsScanning) {
-                        if ($pm.ScanPct -ge 0) {
-                            $PrgTotal.Style = "Continuous"; $PrgTotal.Value = $pm.ScanPct
+            if (-not $job.IsPaused) {
+                Drain-JobLogStream $job
+                if ($job.Process -and $job.Process.HasExited) {
+                    if (-not $job.PSObject.Properties['Completing']) { $job | Add-Member -NotePropertyName Completing -NotePropertyValue $true -Force }
+                    else { $job.Completing = $true }
+                    $completedJobs += $job
+                    continue
+                }
+                if ($job.UiRefreshSw.ElapsedMilliseconds -ge 500) {
+                    $anyProgressChanged = $true
+                    if ($Global:SelectedProfileId -eq $pidKey) {
+                        $Global:ActiveStoreRef = $job.EventStore
+                        $pm = Get-JobProgressMetrics $job
+                        if ($job.EventStore.Dirty -or $pm.IsScanning) { Refresh-DetailsGrid (-not $pm.IsScanning) }
+                        if ($pm.IsScanning) {
+                            if ($pm.ScanPct -ge 0) {
+                                $PrgTotal.Style = "Continuous"; $PrgTotal.Value = $pm.ScanPct
+                            } else {
+                                $PrgTotal.Style = "Marquee"; $PrgTotal.MarqueeAnimationSpeed = 28
+                            }
+                            $LblProgress.Text = $pm.ProgressText
+                        } elseif ($pm.HasTotal) {
+                            $PrgTotal.Style = "Continuous"; $PrgTotal.Value = $pm.Percent
+                            $LblProgress.Text = $pm.ProgressText
                         } else {
                             $PrgTotal.Style = "Marquee"; $PrgTotal.MarqueeAnimationSpeed = 28
+                            $LblProgress.Text = $pm.ProgressText
                         }
-                        $LblProgress.Text = $pm.ProgressText
-                    } elseif ($pm.HasTotal) {
-                        $PrgTotal.Style = "Continuous"; $PrgTotal.Value = $pm.Percent
-                        $LblProgress.Text = $pm.ProgressText
-                    } else {
-                        $PrgTotal.Style = "Marquee"; $PrgTotal.MarqueeAnimationSpeed = 28
-                        $LblProgress.Text = $pm.ProgressText
+                        $LblFolderCount.Text = $pm.ItemLabel
                     }
-                    $LblFolderCount.Text = $pm.ItemLabel
+                    $job.UiRefreshSw.Restart()
                 }
-                $job.UiRefreshSw.Restart()
             }
         }
-    }
-    if ($anyProgressChanged) {
-        foreach ($row in $DgvProfiles.Rows) {
-            $rid = [string]$row.Tag
-            if ($Global:ActiveJobs.ContainsKey($rid)) {
-                $j = $Global:ActiveJobs[$rid]
-                $row.Cells[3].Value = if ($j.IsPaused) { "Paused" } else { "Running" }
-                $pmRow = Get-JobProgressMetrics $j
-                $row.Cells[4].Value = if ($j.IsPaused) { "$($pmRow.Percent)% (Paused)" } else { $pmRow.GridText }
+        if ($anyProgressChanged) {
+            foreach ($row in $DgvProfiles.Rows) {
+                $rid = [string]$row.Tag
+                if ($Global:ActiveJobs.ContainsKey($rid)) {
+                    $j = $Global:ActiveJobs[$rid]
+                    $row.Cells[3].Value = if ($j.IsPaused) { "Paused" } else { "Running" }
+                    $pmRow = Get-JobProgressMetrics $j
+                    $row.Cells[4].Value = if ($j.IsPaused) { "$($pmRow.Percent)% (Paused)" } else { $pmRow.GridText }
+                }
             }
         }
-    }
-    foreach ($cj in $completedJobs) {
-        [void](Complete-ProfileJob $cj)
+        foreach ($cj in $completedJobs) {
+            try {
+                [void](Complete-ProfileJob $cj)
+            } catch {
+                $errMsg = "[ERROR]   Job finalization failed for '$($cj.Profile.Name)': $($_.Exception.Message)"
+                try { Append-JobRawLine $cj $errMsg } catch {}
+                try { if ($cj.Profile -and $cj.Profile.Id) { $Global:ActiveJobs.Remove($cj.Profile.Id) } } catch {}
+                try {
+                    if ($cj.Profile) {
+                        $cj.Profile.Status = "Error"
+                        Save-Tasks
+                    }
+                    Sync-TasksToUI
+                } catch {}
+            }
+        }
+        if ($Global:ActiveJobs.Count -eq 0) {
+            $Global:JobTimer.Stop()
+        }
+    } finally {
+        $Global:InJobTimerTick = $false
     }
 })
 
